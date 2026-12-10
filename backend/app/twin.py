@@ -251,6 +251,7 @@ class DigitalTwin:
         net["ts"] = ts
         pairs_last: dict[str, int] = {}
         dev_last: dict[str, int] = {}
+        net["flows_last"] = [{k: f[k] for k in ("src", "dst", "port", "bytes", "action")} for f in msg["flows"]]
         for f in msg["flows"]:
             src, dst = f["src"], f["dst"]
             try:
@@ -290,6 +291,10 @@ class DigitalTwin:
             "denied": net["denied"],
             "policy_mismatch": net["mismatch"],
             "blocked": list(reversed(net["blocked"])),
+            # last minute's connections, biggest first (the 3D view animates them)
+            "flows": [{"src": f["src"], "dst": f["dst"], "port": f["port"], "action": f["action"],
+                       "kbps": round(f["bytes"] * 8 / span / 1000, 2)}
+                      for f in sorted(net.get("flows_last", []), key=lambda f: -f["bytes"])[:120]],
             "zones": {z: [d.id for d in DEVICES if d.zone == z] for z in ZONE_IDS},
         }
 
@@ -622,6 +627,7 @@ class DigitalTwin:
                 "twin_temperature": round(rt.t_hat, 2),
                 "humidity": m["humidity"],
                 "occupancy": m["occupancy"],
+                "people": m.get("people", int(m["occupancy"])),
                 "hvac_mode": m["hvac_mode"],
                 "setpoint": m["setpoint"],
                 "valve": m["valve"],

@@ -1,7 +1,6 @@
 import { fmtDuration, fmtPower, fmtTime } from "../format";
 import { ICONS } from "../devices";
-import type { Alert, House } from "../types";
-import type { Selection } from "./FloorPlan";
+import type { Alert, House, Selection } from "../types";
 
 function icon(a: Alert, house: House) {
   if (a.diagnosis === "window") return "🪟 ";
@@ -10,17 +9,18 @@ function icon(a: Alert, house: House) {
   return "";
 }
 
-export function AlertsPanel({ alerts, house, now, onSelect }: {
+export function AlertsPanel({ alerts, house, now, onSelect, compact = false }: {
   alerts: Alert[];
   house: House;
   now: number | null;
   onSelect: (s: Selection) => void;
+  compact?: boolean;
 }) {
   const names: Record<string, string> = { outdoor: "Outdoors", ...Object.fromEntries(house.rooms.map((r) => [r.id, r.name])) };
   const active = alerts.filter((a) => a.resolved_at == null);
-  const resolved = alerts.filter((a) => a.resolved_at != null).slice(0, 8);
+  const resolved = alerts.filter((a) => a.resolved_at != null).slice(0, compact ? 2 : 8);
   return (
-    <section className="card alerts">
+    <section className={`card alerts ${compact ? "compact" : ""}`}>
       <div className="card-head">
         <h2>Twin alerts</h2>
         <span className={`pill ${active.length ? "warning" : "ok"}`}>{active.length ? `${active.length} active` : "All clear"}</span>

@@ -103,6 +103,15 @@ export interface NetworkLive {
   denied: number;
   policy_mismatch: number;
   blocked: { ts: number; src: string; dst: string; port: number; reason: string }[];
+  flows: Flow[];
+}
+
+export interface Flow {
+  src: string;
+  dst: string;
+  port: number;
+  kbps: number;
+  action: "allow" | "deny";
 }
 
 export interface RoomLive {
@@ -110,6 +119,7 @@ export interface RoomLive {
   twin_temperature: number;
   humidity: number;
   occupancy: boolean;
+  people: number;
   hvac_mode: HvacMode;
   setpoint: number;
   valve: number; // % open
@@ -192,3 +202,6 @@ export interface ForecastResponse {
   baseline: Forecast;
   whatif: Forecast | null;
 }
+
+/** What is selected in the 3D house. */
+export type Selection = { type: "room" | "device"; id: string };

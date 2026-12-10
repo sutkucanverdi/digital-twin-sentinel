@@ -11,7 +11,7 @@ export const ICONS: Record<string, string> = {
 export const ZONE_COLOR: Record<ZoneId, string> = {
   main: "#38bdf8",
   iot: "#a78bfa",
-  cameras: "#f87171",
+  cameras: "#fb923c",
   servers: "#34d399",
   infra: "#94a3b8",
   guest: "#fbbf24",

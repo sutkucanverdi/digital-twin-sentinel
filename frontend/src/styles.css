@@ -202,3 +202,65 @@ footer { margin-top: 18px; font-size: 12px; text-align: center; }
 .matrix td.deny { color: #475569; }
 .controls-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; font-size: 12.5px; }
 .controls-list .pill { margin-right: 8px; display: inline-block; min-width: 72px; text-align: center; }
+
+/* ---- 3D stage: the house is the interface ---- */
+.stage { position: fixed; inset: 0; overflow: hidden; background: #0b1120; }
+.stage canvas { display: block; }
+.hud { position: absolute; z-index: 30; }
+.hud .card, .hud-toolbar, .hud-dock, .hud-top .header, .hud-hint {
+  background: rgba(13, 20, 36, 0.72); backdrop-filter: blur(14px) saturate(1.2); -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(148, 163, 184, 0.18); box-shadow: 0 10px 40px rgba(0, 0, 0, 0.35);
+}
+.hud-top { top: 12px; left: 12px; right: 12px; pointer-events: none; }
+.hud-top .header { pointer-events: auto; margin: 0; padding: 10px 16px; border-radius: 14px; gap: 10px 28px; }
+.hud-top h1 { font-size: 16px; }
+.hud-toolbar { top: 84px; left: 12px; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; padding: 8px 10px; border-radius: 12px; max-width: calc(100% - 480px); }
+.layer-toggles { display: flex; gap: 10px; font-size: 12px; color: var(--muted); text-transform: capitalize; }
+.layer-toggles label { display: inline-flex; gap: 4px; align-items: center; cursor: pointer; }
+.hud-dock { bottom: 14px; left: 50%; transform: translateX(-50%); display: flex; gap: 6px; padding: 6px; border-radius: 14px; }
+.hud-dock button { background: transparent; border-color: transparent; font-size: 13px; padding: 7px 12px; border-radius: 9px; }
+.hud-dock button.active { background: #1e3a5f; border-color: var(--accent); }
+.hud-alerts { left: 12px; bottom: 14px; width: 340px; max-height: 42vh; overflow: auto; }
+.alerts.compact { padding: 12px; }
+.alerts.compact ul { max-height: 30vh; }
+.alerts.compact .card-head { margin-bottom: 6px; }
+.hud-lab { right: 12px; bottom: 72px; width: 380px; }
+.hud-drawer { top: 84px; right: 12px; bottom: 72px; width: 460px; overflow: auto; border-radius: 14px; animation: slide-in 0.35s cubic-bezier(.2, .8, .2, 1); }
+.hud-drawer .card { min-height: 100%; }
+.hud-sheet { top: 150px; left: 12px; bottom: 72px; width: min(820px, calc(100% - 500px)); overflow: auto; border-radius: 14px; animation: rise 0.35s cubic-bezier(.2, .8, .2, 1); }
+.hud-sheet .card, .hud-sheet .network > .card { background: rgba(13, 20, 36, 0.82); }
+.hud-sheet .col, .hud-sheet .network { gap: 12px; }
+.hud .close { position: absolute; top: 10px; right: 10px; z-index: 2; background: rgba(30, 41, 59, 0.9); border-radius: 50%; width: 28px; height: 28px; padding: 0; }
+.hud-hint { left: 50%; bottom: 74px; transform: translateX(-50%); font-size: 12px; padding: 6px 14px; border-radius: 99px; pointer-events: none; }
+@keyframes slide-in { from { transform: translateX(30px); opacity: 0; } }
+@keyframes rise { from { transform: translateY(20px); opacity: 0; } }
+@media (max-width: 1100px) {
+  .hud-drawer { width: auto; left: 12px; top: auto; height: 55vh; }
+  .hud-toolbar { max-width: calc(100% - 24px); }
+  .hud-sheet { width: auto; right: 12px; }
+}
+
+/* labels floating in the 3D scene */
+.room-tag { display: flex; flex-direction: column; align-items: center; gap: 1px; white-space: nowrap; padding: 4px 9px; border-radius: 9px;
+  background: rgba(15, 23, 42, 0.78); border: 1px solid rgba(148, 163, 184, 0.3); color: #e2e8f0; font-size: 12px; cursor: pointer; }
+.room-tag .name { font-size: 11px; color: #cbd5e1; }
+.room-tag .vals { display: flex; gap: 5px; align-items: center; font-size: 13px; }
+.room-tag.selected { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.35); }
+.room-tag.warning { border-color: var(--warn); }
+.room-tag.alert { border-color: var(--crit); animation: pulse 1.2s infinite; }
+.pin { width: 30px; height: 30px; padding: 0; border-radius: 50%; display: grid; place-items: center; font-size: 15px;
+  background: rgba(15, 23, 42, 0.85); border: 2px solid; transition: transform 0.2s; }
+.pin:hover { transform: scale(1.25); }
+.pin.active { box-shadow: 0 0 12px rgba(56, 189, 248, 0.8); }
+.pin.selected { transform: scale(1.35); background: #1e3a5f; }
+.pin.offline { opacity: 0.35; }
+.net-tag { white-space: nowrap; font-size: 12px; padding: 3px 9px; border-radius: 99px; background: rgba(15, 23, 42, 0.85); border: 1px solid #334155; color: #e2e8f0; }
+.net-tag.fw { border-color: #34d399; color: #a7f3d0; }
+.hud-top .brand p { display: none; }
+.hud-top .header { flex-wrap: nowrap; }
+.hud-top .header-stats { gap: 18px; flex-wrap: nowrap; }
+.hud-top .stat .value { font-size: 12.5px; white-space: nowrap; }
+.hud-top .logo { width: 32px; height: 32px; font-size: 19px; }
+@media (max-width: 1300px) { .hud-top .stat:nth-child(3) { display: none; } }
+.hud-drawer .card-head { padding-right: 34px; }
+.hud-sheet .card-head { padding-right: 34px; }
