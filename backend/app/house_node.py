@@ -13,6 +13,11 @@ over the bus:
                 sim/control/scenario     inject / clear hidden faults
 
 Run against a broker:  python -m app.house_node --host localhost --port 1883
+
+With ``MQTT_SECRETS`` and ``MQTT_CA`` set (the Docker setup), the house opens one
+TLS connection per account (each Wi-Fi device, the Zigbee coordinator, the router,
+the boiler gateway, the weather station), so the broker's ACL applies to every
+device separately.
 """
 from __future__ import annotations
 
@@ -23,9 +28,9 @@ import threading
 import time
 from datetime import datetime, timezone
 
-from .bus import MqttBus, _BaseBus
+from .bus import IdentityBus, MqttBus, _BaseBus
 from .house import ROOM_BY_ID
-from .physical import FAULT_KINDS, PhysicalHouse
+from .physical import ATTACK_KINDS, FAULT_KINDS, PhysicalHouse
 
 SIM_START = datetime(2026, 1, 15, 6, 0, tzinfo=timezone.utc).timestamp()
 SPEEDS = (0, 1, 10, 60, 300, 900)
@@ -71,13 +76,15 @@ class HouseNode:
             self.publish_status()
 
     def _on_scenario(self, topic: str, msg: dict) -> None:
-        room = msg.get("room")
+        room, kind = msg.get("room"), msg.get("kind")
         if room is not None and room not in ROOM_BY_ID:
             return
         if msg.get("action") == "clear":
             self.house.clear_faults(room)
-        elif msg.get("action") == "inject" and room and msg.get("kind") in FAULT_KINDS:
-            self.house.set_fault(room, msg["kind"], True)
+        elif msg.get("action") == "inject" and room and kind in FAULT_KINDS:
+            self.house.set_fault(room, kind, True)
+        elif msg.get("action") in ("inject", "stop") and kind in ATTACK_KINDS:
+            self.house.set_attack(kind, msg["action"] == "inject")
         self.publish_status()
 
 
@@ -93,9 +100,25 @@ def main() -> None:
     # paho calls on_connect from its network thread; only raise a flag there and
     # let the main loop do the announcing, so all house code stays on one thread.
     need_announce = threading.Event()
-    bus = MqttBus(args.host, args.port, client_id="house-node",
-                  will=("house/status", {"online": False}),
-                  on_connect=need_announce.set)
+    will = ("house/status", {"online": False})
+    bus: _BaseBus
+    if os.getenv("MQTT_SECRETS"):
+        from .security import ACCOUNTS, account_for_topic, fan_out, load_secrets
+        passwords, ca = load_secrets()["mqtt"], os.getenv("MQTT_CA")
+
+        def connect(account: str) -> MqttBus:
+            sim = account == "sim"
+            return MqttBus(args.host, args.port, client_id=f"house-{account}", username=account,
+                           password=passwords[account], ca_file=ca,
+                           will=will if sim else None, on_connect=need_announce.set if sim else None)
+
+        bus = IdentityBus(connect, account_for_topic, fan_out)
+        for account in ACCOUNTS:
+            if account != "twin":
+                bus._client(account)  # connect every device up front
+        log.info("house node: %d device connections, TLS=%s", len(bus.clients), bool(ca))
+    else:
+        bus = MqttBus(args.host, args.port, client_id="house-node", will=will, on_connect=need_announce.set)
     node = HouseNode(bus, speed=args.speed, seed=args.seed)
     log.info("house node starting, broker %s:%s", args.host, args.port)
 

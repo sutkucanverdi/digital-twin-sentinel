@@ -41,6 +41,8 @@ from .weather import WeatherProcess, hour_of_day
 STEP_S = 10.0
 TELEMETRY_PERIOD_S = 60.0
 FAULT_KINDS = ("window_open", "radiator_air")
+# Phase 2 attack scenarios (the traffic they generate is still to be written)
+ATTACK_KINDS = ("port_scan", "camera_phone_home", "exfiltration", "rogue_device", "lateral_movement", "command_replay")
 AIR_LOCKED_FACTOR = 0.3  # an air-locked radiator only gets warm at the bottom
 SETPOINTS = {"bathroom": 22.0, "ensuite": 22.0, "hall": 19.0, "landing": 19.0, "wc": 19.0, "gym": 18.0,
              "master": 20.0, "bedroom2": 20.5, "bedroom3": 20.5}
@@ -83,6 +85,7 @@ class PhysicalHouse:
             self.rooms[spec.id] = RoomState(spec=spec, temperature=temp, abs_humidity=absolute_humidity(45.0, temp),
                                             hvac_mode="heat" if heated else "off",
                                             setpoint=SETPOINTS.get(spec.id, 21.0))
+        self.attacks: set[str] = set()
         self.devices = make_devices(self.rng)
         for d in self.devices.values():
             if d.spec.room:
@@ -115,13 +118,23 @@ class PhysicalHouse:
         faults = self.rooms[room_id].faults
         faults.add(kind) if active else faults.discard(kind)
 
+    def set_attack(self, kind: str, active: bool) -> None:
+        if kind not in ATTACK_KINDS:
+            raise ValueError(f"unknown attack {kind}")
+        self.attacks.add(kind) if active else self.attacks.discard(kind)
+
     def clear_faults(self, room_id: str | None = None) -> None:
+        if room_id is None:
+            self.attacks.clear()
         for rid, state in self.rooms.items():
             if room_id is None or rid == room_id:
                 state.faults.clear()
 
     def faults(self) -> dict[str, list[str]]:
-        return {rid: sorted(s.faults) for rid, s in self.rooms.items() if s.faults}
+        out = {rid: sorted(s.faults) for rid, s in self.rooms.items() if s.faults}
+        if self.attacks:
+            out["network"] = sorted(self.attacks)
+        return out
 
     # --- simulation -----------------------------------------------------------
 

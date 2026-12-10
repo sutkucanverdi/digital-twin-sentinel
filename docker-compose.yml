@@ -1,21 +1,39 @@
 services:
+  # One-shot: creates the CA, the broker certificate, per-device MQTT accounts,
+  # command-signing keys and the ACL in ./secrets (kept between runs, never committed).
+  secrets:
+    build: .
+    command: ["python", "-m", "app.security_setup", "--out", "/secrets"]
+    volumes:
+      - ./secrets:/secrets
+
   broker:
     image: eclipse-mosquitto:2
+    entrypoint: ["sh", "/mosquitto/config/start.sh"]
     ports:
-      - "1883:1883"   # MQTT
-      - "9001:9001"   # MQTT over WebSockets
+      - "8883:8883"   # MQTT over TLS 1.3 only
     volumes:
       - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - ./mosquitto/start.sh:/mosquitto/config/start.sh:ro
+      - ./secrets:/secrets:ro
     healthcheck:
-      test: ["CMD", "mosquitto_sub", "-t", "$$SYS/broker/uptime", "-C", "1", "-W", "3"]
+      test: ["CMD-SHELL", "mosquitto_sub -h localhost -p 8883 --cafile /tmp/mosq/ca.crt -u health -P \"$$(cat /secrets/broker/health_password)\" -t '$$SYS/broker/uptime' -C 1 -W 3"]
       interval: 5s
       retries: 10
+    depends_on:
+      secrets:
+        condition: service_completed_successfully
 
   house:
     build: .
     command: ["python", "-m", "app.house_node"]
-    environment:
+    environment: &mqtt
       MQTT_HOST: broker
+      MQTT_PORT: "8883"
+      MQTT_CA: /secrets/certs/ca.crt
+      MQTT_SECRETS: /secrets/mqtt_accounts.json
+    volumes:
+      - ./secrets:/secrets:ro
     depends_on:
       broker:
         condition: service_healthy
@@ -24,8 +42,10 @@ services:
   twin:
     build: .
     environment:
+      <<: *mqtt
       TWIN_TRANSPORT: mqtt
-      MQTT_HOST: broker
+    volumes:
+      - ./secrets:/secrets:ro
     ports:
       - "8000:8000"
     depends_on:

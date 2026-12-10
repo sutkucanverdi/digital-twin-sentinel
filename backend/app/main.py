@@ -27,6 +27,8 @@ from .bus import InMemoryBus, MqttBus, RateMeter, _BaseBus
 from .devices import DEVICE_BY_ID, DEVICES
 from .house import EXTRAS, HOUSE, ROOM_BY_ID, ROOMS
 from .network import describe as describe_network
+from .physical import ATTACK_KINDS
+from .security import allowed, load_secrets
 from .house_node import SIM_START, SPEEDS, HouseNode
 from .twin import DigitalTwin
 
@@ -41,10 +43,13 @@ class TwinService:
     def __init__(self, transport: str) -> None:
         self.bus: _BaseBus
         if transport == "mqtt":
+            creds = {}
+            if os.getenv("MQTT_SECRETS"):  # TLS + the twin's own account
+                creds = {"username": "twin", "password": load_secrets()["mqtt"]["twin"], "ca_file": os.getenv("MQTT_CA")}
             self.bus = MqttBus(os.getenv("MQTT_HOST", "localhost"), int(os.getenv("MQTT_PORT", "1883")),
-                               client_id=f"twin-service-{os.getpid()}")
+                               client_id=f"twin-service-{os.getpid()}", **creds)
         else:
-            self.bus = InMemoryBus()
+            self.bus = InMemoryBus(acl=allowed)  # same ACL as the broker
         self.twin = DigitalTwin(self.bus)  # subscribe before anything is published
         self.sim_status: dict = {}
         self.house_online = transport == "memory"
@@ -83,6 +88,7 @@ class TwinService:
         snap["link"] = {
             "transport": self.bus.transport,
             "broker_connected": self.bus.connected,
+            "secure": self.bus.secure,
             "house_online": self.house_online,
             "msg_rate": round(self.msg_rate, 1),
         }
@@ -113,9 +119,9 @@ class HvacCommand(BaseModel):
 
 
 class ScenarioRequest(BaseModel):
-    action: Literal["inject", "clear"]
+    action: Literal["inject", "clear", "stop"]
     room: str | None = None
-    kind: Literal["window_open", "radiator_air"] | None = None
+    kind: str | None = None
 
 
 class SpeedRequest(BaseModel):
@@ -211,7 +217,10 @@ def get_forecast(room: str | None = None, hvac_mode: HvacMode | None = None,
 def scenario(req: ScenarioRequest) -> dict:
     if req.room is not None:
         _room_or_404(req.room)
-    if req.action == "inject" and (req.room is None or req.kind is None):
+    attack = req.kind in ATTACK_KINDS
+    if req.kind is not None and not attack and req.kind not in ("window_open", "radiator_air"):
+        raise HTTPException(422, f"unknown scenario '{req.kind}'")
+    if req.action == "inject" and not attack and (req.room is None or req.kind is None):
         raise HTTPException(422, "inject needs a room and a fault kind")
     _require_link()
     svc.bus.publish("sim/control/scenario", req.model_dump(), qos=1)
