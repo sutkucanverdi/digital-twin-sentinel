@@ -441,7 +441,7 @@ button.danger:hover:not(:disabled) { background: rgba(239, 68, 68, 0.28); border
 /* ---- Story Bar ---- */
 .story-bar {
   pointer-events: auto;
-  width: min(100%, 560px);
+  width: min(100%, 620px);
   border-radius: var(--radius);
   padding: 9px 11px;
   animation: rise 0.25s ease-out;
@@ -518,6 +518,13 @@ button.danger:hover:not(:disabled) { background: rgba(239, 68, 68, 0.28); border
   align-items: center;
   gap: 4px;
   white-space: nowrap;
+  min-width: 0;
+}
+.story-step-meta {
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
 }
 .story-dot {
   display: inline-grid;
@@ -642,6 +649,10 @@ button.danger:hover:not(:disabled) { background: rgba(239, 68, 68, 0.28); border
   align-items: flex-start;
   gap: 10px;
   margin-bottom: 10px;
+}
+.card-head > button {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .pill {
@@ -895,6 +906,13 @@ button.danger:hover:not(:disabled) { background: rgba(239, 68, 68, 0.28); border
 .pin.active { box-shadow: 0 0 12px rgba(56, 189, 248, 0.8); }
 .pin.selected { transform: scale(1.35); background: #1e3a5f; }
 .pin.offline { opacity: 0.35; }
+.pin.dimmed { opacity: 0.3; }
+.pin.dimmed:hover { opacity: 0.85; }
+.pin.blocked-hit {
+  border-color: #ef4444 !important;
+  background: rgba(69, 10, 10, 0.9);
+  box-shadow: 0 0 12px rgba(239, 68, 68, 0.75);
+}
 .pin.threat {
   border-color: #ef4444 !important;
   background: #450a0a;
@@ -911,6 +929,7 @@ button.danger:hover:not(:disabled) { background: rgba(239, 68, 68, 0.28); border
   color: #e2e8f0;
 }
 .net-tag.fw { border-color: #34d399; color: #a7f3d0; }
+.net-tag.fw.blocking { border-color: #ef4444; color: #fecaca; background: rgba(69, 10, 10, 0.88); }
 .net-tag.rogue { border-color: #ef4444; color: #fecaca; background: rgba(69, 10, 10, 0.85); }
 
 @keyframes pulse { 50% { opacity: 0.35; } }

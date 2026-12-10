@@ -356,7 +356,7 @@ export function StoryBar({ house, snapshot, onInspect, onOpenNetwork }: {
                 <span className="story-dot">{s.status === "done" ? "✓" : s.status === "warn" ? "!" : "○"}</span>
                 <b>{s.num} {s.title}</b>
               </span>
-              {s.meta && <span className="muted small">{s.meta}</span>}
+              {s.meta && <span className="story-step-meta muted small">{s.meta}</span>}
             </div>
             <span className="story-step-detail" title={s.detail}>{s.detail}</span>
           </li>

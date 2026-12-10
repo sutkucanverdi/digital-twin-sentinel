@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { Profiler, useState } from "react";
 import { AlertsPanel } from "./components/AlertsPanel";
 import { DevicePanel } from "./components/DevicePanel";
 import { DevicesView } from "./components/DevicesView";
@@ -10,6 +10,7 @@ import { ScenarioLab } from "./components/ScenarioLab";
 import { StoryBar } from "./components/StoryBar";
 import { ZONE_COLOR } from "./devices";
 import { type FloorView, House3D, type Layers, type Overlay } from "./three/House3D";
+import { recordCommit } from "./three/PerfProbe";
 import { deviceFloor } from "./three/placement";
 import type { Selection, WorkMode, ZoneFilter, ZoneId } from "./types";
 import { useTwin } from "./useTwin";
@@ -65,6 +66,7 @@ export default function App() {
   const [view, setView] = useState<FloorView>("ground");
   const [overlay, setOverlay] = useState<Overlay>("model");
   const [layers, setLayers] = useState<Layers>({ devices: true, flows: false, labels: true });
+  const [allPins, setAllPins] = useState(false);
   const [zoneFilter, setZoneFilter] = useState<ZoneFilter>("all");
   const [drawer, setDrawer] = useState<DrawerView>(null);
   const [prevDrawer, setPrevDrawer] = useState<DrawerPanel | null>(null);
@@ -154,6 +156,7 @@ export default function App() {
 
   return (
     <div className={`stage ${drawer ? "drawer-open" : ""}`}>
+      <Profiler id="house3d" onRender={recordCommit}>
       <House3D
         house={house}
         snapshot={snapshot}
@@ -164,7 +167,10 @@ export default function App() {
         layers={layers}
         focusKey={focusKey}
         zoneFilter={zoneFilter}
+        mode={mode}
+        allPins={allPins}
       />
+      </Profiler>
 
       <div className="hud hud-top">
         <Header house={house} snapshot={snapshot} connected={connected} mode={mode} onMode={switchMode} />
@@ -191,7 +197,10 @@ export default function App() {
                     type="button"
                     className={`zone-chip ${active ? "active" : ""} ${zf.id === "blocked" ? "blocked" : ""}`}
                     style={active && dotColor ? { borderColor: dotColor, color: "#fff" } : undefined}
-                    onClick={() => setZoneFilter(zf.id)}
+                    onClick={() => {
+                      setZoneFilter(zf.id);
+                      if (zf.id === "blocked" && view === "upper") setView("ground");
+                    }}
                   >
                     {dotColor && <span className="zone-chip-dot" style={{ background: dotColor }} />}
                     {zf.label}
@@ -227,6 +236,20 @@ export default function App() {
                   {label}
                 </label>
               ))}
+              {mode === "home" && (
+                <label title="Show all device pins, including idle devices">
+                  <input
+                    type="checkbox"
+                    checked={allPins}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setAllPins(next);
+                      if (next && !layers.devices) setLayers({ ...layers, devices: true });
+                    }}
+                  />
+                  All pins
+                </label>
+              )}
             </div>
           </>
         )}
@@ -282,20 +305,25 @@ export default function App() {
           <div className="drawer-head">
             <div className="drawer-crumb">
               {prevDrawer ? (
-                <button
-                  type="button"
-                  className="crumb-back"
-                  onClick={() => {
-                    setDrawer({ kind: prevDrawer });
-                    setPrevDrawer(null);
-                  }}
-                >
-                  ← {PANEL_LABEL[prevDrawer]}
-                </button>
-              ) : (
-                <span className="muted">{MODE_LABEL[mode]}</span>
-              )}
-              <span className="muted" aria-hidden="true">/</span>
+                <>
+                  <button
+                    type="button"
+                    className="crumb-back"
+                    onClick={() => {
+                      setDrawer({ kind: prevDrawer });
+                      setPrevDrawer(null);
+                    }}
+                  >
+                    ← {PANEL_LABEL[prevDrawer]}
+                  </button>
+                  <span className="muted" aria-hidden="true">/</span>
+                </>
+              ) : MODE_LABEL[mode] !== drawerTitle ? (
+                <>
+                  <span className="muted">{MODE_LABEL[mode]}</span>
+                  <span className="muted" aria-hidden="true">/</span>
+                </>
+              ) : null}
               <b className="drawer-title">{drawerTitle}</b>
             </div>
             <button type="button" className="drawer-close" onClick={closeDrawer} aria-label="Close drawer">

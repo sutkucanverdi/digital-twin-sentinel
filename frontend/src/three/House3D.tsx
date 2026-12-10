@@ -4,11 +4,12 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { ICONS, isActive, summary, ZONE_COLOR } from "../devices";
 import { humidityColor, powerColor, residualColor, temperatureColor } from "../format";
-import type { DeviceSpec, House, RoomLive, RoomSpec, Snapshot, Selection, ZoneFilter } from "../types";
+import type { DeviceSpec, House, RoomLive, RoomSpec, Selection, Snapshot, WorkMode, ZoneFilter, ZoneId } from "../types";
 import { Flows } from "./Flows";
+import { PERF_ENABLED, PerfProbe } from "./PerfProbe";
 import { Car, FurnitureFloor, Person } from "./Furniture";
-import { deviceFloor, devicePosition } from "./placement";
 import { FLOOR_HEIGHT, WALL_HEIGHT, WALL_T, wallsForFloor, type WallSeg } from "./geometry";
+import { deviceFloor, devicePosition } from "./placement";
 
 export type FloorView = "ground" | "upper" | "exploded";
 export type Overlay = "model" | "temperature" | "humidity" | "power" | "residual";
@@ -34,6 +35,102 @@ const MATERIAL: Record<string, string> = {
 
 const PEOPLE_COLORS = ["#2563eb", "#db2777", "#16a34a", "#f59e0b"];
 
+/** Device kinds that stay visible as pins in Smart Home mode even while idle. */
+const KEY_PIN_KINDS = new Set([
+  "lock", "garage_door", "camera", "coffee_maker", "ev_charger",
+  "smoke", "leak", "router", "hub",
+]);
+
+// Reusable colours for zero-allocation mode-tone lerping.
+const BG_DAY_HOME = new THREE.Color("#1a2436");
+const BG_NIGHT_HOME = new THREE.Color("#0b1120");
+const BG_DAY_LAB = new THREE.Color("#111927");
+const BG_NIGHT_LAB = new THREE.Color("#070c17");
+const BG_NETWORK = new THREE.Color("#060c18");
+const SUN_DAY = new THREE.Color("#fff4e0");
+const SUN_NIGHT = new THREE.Color("#9db4ff");
+const SUN_NET = new THREE.Color("#93c5fd");
+const AMBIENT_HOME = new THREE.Color("#ffffff");
+const AMBIENT_NET = new THREE.Color("#94b8e8");
+const HEMI_SKY_HOME = new THREE.Color("#dbeafe");
+const HEMI_SKY_NET = new THREE.Color("#60a5fa");
+const HEMI_GND_HOME = new THREE.Color("#3f3a33");
+const HEMI_GND_NET = new THREE.Color("#0f172a");
+const WALL_BP_EMISSIVE = new THREE.Color("#1e3a5f");
+const BP_FLOOR_BASE = new THREE.Color("#121c2e");
+
+const _tmpColor = new THREE.Color();
+const _tmpBp = new THREE.Color();
+const _tmpLab = new THREE.Color();
+
+interface BaseTone {
+  color: THREE.Color;
+  emissive: THREE.Color;
+  emissiveIntensity: number;
+  opacity: number;
+  transparent: boolean;
+  depthWrite: boolean;
+}
+
+/** Smoothly desaturates and dims architectural meshes according to mode weights. */
+function applyToneToGroup(root: THREE.Object3D | null, net: number, lab: number) {
+  if (!root) return;
+  root.traverse((obj) => {
+    if (obj.userData?.toneSkip) return;
+    if (!(obj instanceof THREE.Mesh)) return;
+    const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+    const isWall = obj.userData?.toneKind === "wall";
+
+    for (const mat of mats) {
+      if (!(mat instanceof THREE.MeshStandardMaterial)) continue;
+      if (mat.userData?.toneSkip) continue;
+
+      let base = mat.userData.baseTone as BaseTone | undefined;
+      if (!base) {
+        base = {
+          color: mat.color.clone(),
+          emissive: mat.emissive.clone(),
+          emissiveIntensity: mat.emissiveIntensity,
+          opacity: mat.opacity,
+          transparent: mat.transparent,
+          depthWrite: mat.depthWrite,
+        };
+        mat.userData.baseTone = base;
+      }
+
+      // Compute desaturated cool blueprint shade from luminance.
+      const lum = base.color.r * 0.299 + base.color.g * 0.587 + base.color.b * 0.114;
+      _tmpBp.setRGB(lum * 0.34 + 0.04, lum * 0.44 + 0.07, lum * 0.58 + 0.12);
+      _tmpLab.copy(base.color).multiplyScalar(0.84);
+
+      _tmpColor.copy(base.color).lerp(_tmpLab, lab).lerp(_tmpBp, net);
+      mat.color.copy(_tmpColor);
+
+      if (isWall) {
+        mat.emissive.copy(base.emissive).lerp(WALL_BP_EMISSIVE, net);
+        mat.emissiveIntensity = THREE.MathUtils.lerp(base.emissiveIntensity, 0.24, net);
+        const wantTransparent = base.transparent || net > 0.01;
+        if (mat.transparent !== wantTransparent) {
+          mat.transparent = wantTransparent;
+          mat.needsUpdate = true;
+        }
+        mat.opacity = THREE.MathUtils.lerp(base.opacity, 0.36, net);
+        mat.depthWrite = base.transparent ? base.depthWrite : net < 0.05;
+      } else if (base.transparent) {
+        mat.opacity = THREE.MathUtils.lerp(base.opacity, base.opacity * 0.72, net);
+      } else {
+        const wantTransparent = net > 0.02;
+        if (mat.transparent !== wantTransparent) {
+          mat.transparent = wantTransparent;
+          mat.needsUpdate = true;
+        }
+        mat.opacity = THREE.MathUtils.lerp(1, 0.76, net);
+        mat.depthWrite = true;
+      }
+    }
+  });
+}
+
 /** "hsl(215 65% 42%)" (CSS4) → a THREE colour. */
 function cssColor(s: string): THREE.Color {
   const m = s.match(/hsl\(([\d.]+)\s+([\d.]+)%\s+([\d.]+)%\)/);
@@ -58,6 +155,8 @@ interface Props {
   layers: Layers;
   focusKey: number;
   zoneFilter?: ZoneFilter;
+  mode?: WorkMode;
+  allPins?: boolean;
 }
 
 export function House3D(props: Props) {
@@ -65,21 +164,47 @@ export function House3D(props: Props) {
     <Canvas shadows camera={{ position: [25, 21, 27], fov: 38, near: 0.5, far: 300 }} dpr={[1, 2]}
       onPointerMissed={() => props.onSelect(null)}>
       <Scene {...props} />
+      {PERF_ENABLED && <PerfProbe />}
     </Canvas>
   );
 }
 
-function Scene({ house, snapshot, selected, onSelect, view, overlay, layers, focusKey }: Props) {
+function Scene({
+  house,
+  snapshot,
+  selected,
+  onSelect,
+  view,
+  overlay,
+  layers,
+  focusKey,
+  zoneFilter = "all",
+  mode = "home",
+  allPins = false,
+}: Props) {
   const offsets = useRef<V3[]>(FLOOR_TARGETS[view].map((v) => [...v] as V3));
   const groups = [useRef<THREE.Group>(null), useRef<THREE.Group>(null)];
+  const archRefs = [useRef<THREE.Group>(null), useRef<THREE.Group>(null)];
+  const plinthRef = useRef<THREE.Group>(null);
   const controls = useRef<CameraControls>(null);
   const [upperVisible, setUpperVisible] = useState(view !== "ground");
+
+  const bgRef = useRef<THREE.Color>(null);
+  const fogRef = useRef<THREE.Fog>(null);
+  const ambientRef = useRef<THREE.AmbientLight>(null);
   const sun = useRef<THREE.DirectionalLight>(null);
   const hemi = useRef<THREE.HemisphereLight>(null);
+
+  // Smoothly interpolated mode weights (~0.6 s transition).
+  const toneRef = useRef({ net: mode === "network" ? 1 : 0, lab: mode === "lab" ? 1 : 0 });
+  const lastToneApplied = useRef({ net: -1, lab: -1 });
+  const bgTarget = useMemo(() => new THREE.Color(), []);
+  const sunTarget = useMemo(() => new THREE.Color(), []);
+
   const ts = snapshot?.ts ?? null;
   const irradiance = snapshot?.outdoor.irradiance ?? 0;
 
-  // Smoothly move the floors towards the chosen view.
+  // Smoothly move the floors, sun, and mode tone.
   useFrame((_, dt) => {
     const target = FLOOR_TARGETS[view];
     const k = 1 - Math.exp(-dt * 4);
@@ -90,17 +215,69 @@ function Scene({ house, snapshot, selected, onSelect, view, overlay, layers, foc
     });
     const vis = offsets.current[1][1] < HIDDEN_Y - 1;
     if (vis !== upperVisible) setUpperVisible(vis);
-    // the sun follows the simulated clock
-    if (sun.current && ts != null) {
-      const hour = ((ts / 3600) % 24 + 24) % 24;
-      const a = ((hour - 6) / 12) * Math.PI; // 0 at 06:00, π at 18:00
-      const up = Math.max(Math.sin(a), 0.05);
-      sun.current.position.set(9 + Math.cos(a) * 25, 4 + up * 26, 5 + 18);
-      sun.current.target.updateMatrixWorld();
-      const day = Math.min(1, irradiance / 300);
-      sun.current.intensity = THREE.MathUtils.lerp(sun.current.intensity, 0.35 + day * 2.4, k);
-      sun.current.color.set(day > 0.1 ? "#fff4e0" : "#9db4ff");
-      if (hemi.current) hemi.current.intensity = THREE.MathUtils.lerp(hemi.current.intensity, 0.45 + day * 0.6, k);
+
+    // Smoothly lerp scene tone weights over ~0.6 s.
+    const tk = 1 - Math.exp(-dt * 5.5);
+    const tNet = mode === "network" ? 1 : 0;
+    const tLab = mode === "lab" ? 1 : 0;
+    toneRef.current.net += (tNet - toneRef.current.net) * tk;
+    toneRef.current.lab += (tLab - toneRef.current.lab) * tk;
+    if (Math.abs(toneRef.current.net - tNet) < 0.001) toneRef.current.net = tNet;
+    if (Math.abs(toneRef.current.lab - tLab) < 0.001) toneRef.current.lab = tLab;
+
+    const { net, lab } = toneRef.current;
+
+    // Background & fog lerp.
+    const isDay = irradiance > 50;
+    bgTarget
+      .copy(isDay ? BG_DAY_HOME : BG_NIGHT_HOME)
+      .lerp(isDay ? BG_DAY_LAB : BG_NIGHT_LAB, lab)
+      .lerp(BG_NETWORK, net);
+    if (bgRef.current) bgRef.current.lerp(bgTarget, tk);
+    if (fogRef.current) fogRef.current.color.lerp(bgTarget, tk);
+
+    // Ambient & hemisphere lighting.
+    if (ambientRef.current) {
+      const ambTarget = THREE.MathUtils.lerp(THREE.MathUtils.lerp(0.35, 0.27, lab), 0.24, net);
+      ambientRef.current.intensity = THREE.MathUtils.lerp(ambientRef.current.intensity, ambTarget, tk);
+      ambientRef.current.color.copy(AMBIENT_HOME).lerp(AMBIENT_NET, net);
+    }
+
+    const day = Math.min(1, irradiance / 300);
+    if (hemi.current) {
+      const hemiBase = 0.45 + day * 0.6;
+      const hemiTarget = THREE.MathUtils.lerp(THREE.MathUtils.lerp(hemiBase, hemiBase * 0.76, lab), 0.44, net);
+      hemi.current.intensity = THREE.MathUtils.lerp(hemi.current.intensity, hemiTarget, tk);
+      hemi.current.color.copy(HEMI_SKY_HOME).lerp(HEMI_SKY_NET, net);
+      hemi.current.groundColor.copy(HEMI_GND_HOME).lerp(HEMI_GND_NET, net);
+    }
+
+    // The sun follows the simulated clock, dimmed in lab/network modes.
+    if (sun.current) {
+      if (ts != null) {
+        const hour = ((ts / 3600) % 24 + 24) % 24;
+        const a = ((hour - 6) / 12) * Math.PI; // 0 at 06:00, π at 18:00
+        const up = Math.max(Math.sin(a), 0.05);
+        sun.current.position.set(9 + Math.cos(a) * 25, 4 + up * 26, 5 + 18);
+        sun.current.target.updateMatrixWorld();
+      }
+      const sunBase = ts != null ? 0.35 + day * 2.4 : 1.5;
+      const sunIntTarget = THREE.MathUtils.lerp(THREE.MathUtils.lerp(sunBase, sunBase * 0.72, lab), 0.55, net);
+      sun.current.intensity = THREE.MathUtils.lerp(sun.current.intensity, sunIntTarget, tk);
+      sunTarget.copy(day > 0.1 || ts == null ? SUN_DAY : SUN_NIGHT).lerp(SUN_NET, net);
+      sun.current.color.lerp(sunTarget, tk);
+    }
+
+    // Apply architectural material tone only when mode weights change.
+    if (
+      Math.abs(net - lastToneApplied.current.net) > 0.001 ||
+      Math.abs(lab - lastToneApplied.current.lab) > 0.001
+    ) {
+      lastToneApplied.current.net = net;
+      lastToneApplied.current.lab = lab;
+      applyToneToGroup(plinthRef.current, net, lab);
+      applyToneToGroup(archRefs[0].current, net, lab);
+      applyToneToGroup(archRefs[1].current, net, lab);
     }
   });
 
@@ -130,16 +307,108 @@ function Scene({ house, snapshot, selected, onSelect, view, overlay, layers, foc
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusKey]);
 
+  // When zoneFilter changes to "blocked" in network mode, frame the router/firewall.
+  const prevFocusMeta = useRef<{ zoneFilter: ZoneFilter; mode: WorkMode }>({ zoneFilter, mode });
+  useEffect(() => {
+    const prev = prevFocusMeta.current;
+    prevFocusMeta.current = { zoneFilter, mode };
+    if (mode !== "network" || zoneFilter !== "blocked") return;
+    if (prev.zoneFilter === "blocked" && prev.mode === "network") return;
+    const c = controls.current;
+    const router = house.devices.find((d) => d.id === "router");
+    if (!c || !router) return;
+    const p = devicePosition(router, house);
+    const o = FLOOR_TARGETS[view][deviceFloor(router, house)];
+    const tx = p[0] + o[0];
+    const ty = p[1] + o[1];
+    const tz = p[2] + o[2];
+    void c.setLookAt(tx + 9, ty + 8.5, tz + 10.5, tx + 1.2, ty, tz, true);
+  }, [zoneFilter, mode, house, view]);
+
   const devicesOn = snapshot?.devices ?? {};
   // pins and labels of the ground floor would show through the upper floor
   const showFloor = (f: number) => (f === 0 ? view !== "upper" : upperVisible);
   const blink = Math.floor((ts ?? 0) / 60) % 2 === 0;
+  const effectiveZoneFilter: ZoneFilter = mode === "network" ? zoneFilter : "all";
+
+  // Devices with active alerts or security threats.
+  const alertDevices = useMemo(() => {
+    const set = new Set<string>();
+    for (const a of snapshot?.alerts ?? []) {
+      if (a.resolved_at == null && a.device) set.add(a.device);
+    }
+    for (const t of snapshot?.security?.active ?? []) {
+      if (t.resolved_at == null && t.device) set.add(t.device);
+    }
+    return set;
+  }, [snapshot?.alerts, snapshot?.security?.active]);
+
+  // Devices involved in active cyber attacks (shown in lab mode).
+  const attackDevices = useMemo(() => {
+    const set = new Set<string>();
+    for (const kind of snapshot?.faults?.network ?? []) {
+      const dev = house.attacks[kind]?.device;
+      if (dev) set.add(dev);
+    }
+    return set;
+  }, [snapshot?.faults?.network, house.attacks]);
+
+  // Devices involved in currently denied flows (highlighted under "Blocked only").
+  const deniedDevices = useMemo(() => {
+    const set = new Set<string>();
+    for (const f of snapshot?.network?.flows ?? []) {
+      if (f.action === "deny") {
+        set.add(f.src);
+        set.add(f.dst);
+      }
+    }
+    return set;
+  }, [snapshot?.network?.flows]);
+
+  // Dominant VLAN zone per room for subtle floor tinting in network mode.
+  const roomZones = useMemo(() => {
+    const map: Record<string, ZoneId> = {};
+    for (const r of house.rooms) {
+      const devs = house.devices.filter((d) => d.room === r.id && d.kind !== "light");
+      if (!devs.length) continue;
+      if (effectiveZoneFilter !== "all" && effectiveZoneFilter !== "blocked") {
+        if (devs.some((d) => d.zone === effectiveZoneFilter)) {
+          map[r.id] = effectiveZoneFilter;
+          continue;
+        }
+      }
+      const counts = new Map<ZoneId, number>();
+      for (const d of devs) {
+        const w = d.zone === "infra" ? 0.5 : 1;
+        counts.set(d.zone, (counts.get(d.zone) ?? 0) + w);
+      }
+      let best: ZoneId | undefined;
+      let bestN = -1;
+      for (const [z, n] of counts) {
+        if (n > bestN) { best = z; bestN = n; }
+      }
+      if (best) map[r.id] = best;
+    }
+    return map;
+  }, [house, effectiveZoneFilter]);
+
+  const shouldShowPin = (d: DeviceSpec) => {
+    if (d.kind === "light") return false;
+    if (d.kind === "phone" && devicesOn[d.id]?.home === false) return false;
+    if (mode === "network" || allPins) return true;
+    const isSel = selected?.type === "device" && selected.id === d.id;
+    if (isSel || alertDevices.has(d.id) || isActive(d, devicesOn[d.id]) || KEY_PIN_KINDS.has(d.kind)) {
+      return true;
+    }
+    if (mode === "lab" && attackDevices.has(d.id)) return true;
+    return false;
+  };
 
   return (
     <>
-      <color attach="background" args={[irradiance > 50 ? "#1a2436" : "#0b1120"]} />
-      <fog attach="fog" args={[irradiance > 50 ? "#1a2436" : "#0b1120", 60, 140]} />
-      <ambientLight intensity={0.35} />
+      <color ref={bgRef} attach="background" args={[irradiance > 50 ? "#1a2436" : "#0b1120"]} />
+      <fog ref={fogRef} attach="fog" args={[irradiance > 50 ? "#1a2436" : "#0b1120", 60, 140]} />
+      <ambientLight ref={ambientRef} intensity={0.35} />
       <hemisphereLight ref={hemi} args={["#dbeafe", "#3f3a33", 0.6]} />
       <directionalLight ref={sun} position={[0, 30, 20]} intensity={1.5} castShadow
         shadow-mapSize={[2048, 2048]} shadow-bias={-0.0004}
@@ -148,26 +417,65 @@ function Scene({ house, snapshot, selected, onSelect, view, overlay, layers, foc
       <CameraControls ref={controls} makeDefault minDistance={5} maxDistance={70} maxPolarAngle={Math.PI * 0.46}
         smoothTime={0.6} />
 
-      <Plinth />
+      <group ref={plinthRef}>
+        <Plinth />
+      </group>
 
       {[0, 1].map((floor) => (
         <group key={floor} ref={groups[floor]} visible={floor === 0 || upperVisible}>
-          <FloorModel floor={floor} house={house} snapshot={snapshot} overlay={overlay}
-            selected={selected} onSelect={onSelect} blink={blink} labels={layers.labels && showFloor(floor)}
-            dimmed={floor === 0 && view === "upper"} />
+          <group ref={archRefs[floor]}>
+            <FloorModel
+              floor={floor}
+              house={house}
+              snapshot={snapshot}
+              overlay={overlay}
+              selected={selected}
+              onSelect={onSelect}
+              blink={blink}
+              labels={layers.labels && showFloor(floor)}
+              dimmed={floor === 0 && view === "upper"}
+              mode={mode}
+              toneRef={toneRef}
+              roomZones={roomZones}
+              zoneFilter={effectiveZoneFilter}
+            />
+          </group>
           {layers.devices && showFloor(floor) && house.devices
-            .filter((d) => d.kind !== "light" && deviceFloor(d, house) === floor)
-            .filter((d) => d.kind !== "phone" || devicesOn[d.id]?.home !== false)
-            .map((d) => (
-              <DevicePin key={d.id} spec={d} house={house} snapshot={snapshot}
-                selected={selected?.type === "device" && selected.id === d.id} onSelect={onSelect} />
-            ))}
+            .filter((d) => deviceFloor(d, house) === floor && shouldShowPin(d))
+            .map((d) => {
+              const isSel = selected?.type === "device" && selected.id === d.id;
+              const blockedHit = mode === "network" && effectiveZoneFilter === "blocked" && deniedDevices.has(d.id);
+              const pinDimmed = mode === "network" && !isSel && (
+                effectiveZoneFilter === "blocked"
+                  ? !blockedHit && d.id !== "router"
+                  : effectiveZoneFilter !== "all" && d.zone !== effectiveZoneFilter
+              );
+              return (
+                <DevicePin
+                  key={d.id}
+                  spec={d}
+                  house={house}
+                  snapshot={snapshot}
+                  selected={isSel}
+                  dimmed={pinDimmed}
+                  blockedHighlight={blockedHit}
+                  onSelect={onSelect}
+                />
+              );
+            })}
         </group>
       ))}
 
       {layers.flows && snapshot && (
-        <Flows house={house} flows={snapshot.network.flows} offsets={offsets} upperVisible={upperVisible}
-          threats={new Set((snapshot.security?.active ?? []).map((a) => a.device ?? ""))} />
+        <Flows
+          house={house}
+          flows={snapshot.network.flows}
+          offsets={offsets}
+          upperVisible={upperVisible}
+          threats={new Set((snapshot.security?.active ?? []).map((a) => a.device ?? ""))}
+          zoneFilter={effectiveZoneFilter}
+          selected={selected}
+        />
       )}
     </>
   );
@@ -188,9 +496,34 @@ function Plinth() {
   );
 }
 
-function FloorModel({ floor, house, snapshot, overlay, selected, onSelect, blink, labels, dimmed }: {
-  floor: number; house: House; snapshot: Snapshot | null; overlay: Overlay; selected: Selection | null;
-  onSelect: (s: Selection | null) => void; blink: boolean; labels: boolean; dimmed: boolean;
+function FloorModel({
+  floor,
+  house,
+  snapshot,
+  overlay,
+  selected,
+  onSelect,
+  blink,
+  labels,
+  dimmed,
+  mode,
+  toneRef,
+  roomZones,
+  zoneFilter,
+}: {
+  floor: number;
+  house: House;
+  snapshot: Snapshot | null;
+  overlay: Overlay;
+  selected: Selection | null;
+  onSelect: (s: Selection | null) => void;
+  blink: boolean;
+  labels: boolean;
+  dimmed: boolean;
+  mode: WorkMode;
+  toneRef: { current: { net: number; lab: number } };
+  roomZones: Record<string, ZoneId>;
+  zoneFilter: ZoneFilter;
 }) {
   const rooms = house.rooms.filter((r) => r.floor === floor);
   const extras = house.extras.filter((e) => e.floor === floor);
@@ -203,13 +536,33 @@ function FloorModel({ floor, house, snapshot, overlay, selected, onSelect, blink
   return (
     <group>
       {rooms.map((r) => (
-        <RoomFloor key={r.id} room={r} live={snapshot?.rooms[r.id]} overlay={overlay} floor={floor}
-          selected={selected?.type === "room" && selected.id === r.id} onSelect={onSelect} dimmed={dimmed} />
+        <RoomFloor
+          key={r.id}
+          room={r}
+          live={snapshot?.rooms[r.id]}
+          overlay={overlay}
+          floor={floor}
+          selected={selected?.type === "room" && selected.id === r.id}
+          onSelect={onSelect}
+          dimmed={dimmed}
+          mode={mode}
+          zone={roomZones[r.id]}
+          zoneMatch={zoneFilter !== "all" && zoneFilter !== "blocked" && roomZones[r.id] === zoneFilter}
+        />
       ))}
       {walls.map((w, i) => <Wall key={i} w={w} />)}
       {floor === 1 && <Railings />}
       <FurnitureFloor floor={floor} blink={blink} />
-      {rooms.map((r) => <RoomLife key={r.id} room={r} live={snapshot?.rooms[r.id]} lightOn={Boolean(devices[`lights_${r.id}`]?.on)} walls={walls} />)}
+      {rooms.map((r) => (
+        <RoomLife
+          key={r.id}
+          room={r}
+          live={snapshot?.rooms[r.id]}
+          lightOn={Boolean(devices[`lights_${r.id}`]?.on)}
+          walls={walls}
+          toneRef={toneRef}
+        />
+      ))}
       {floor === 0 && (
         <>
           <GarageDoor open={doorOpen} />
@@ -225,18 +578,49 @@ function FloorModel({ floor, house, snapshot, overlay, selected, onSelect, blink
   );
 }
 
-function RoomFloor({ room, live, overlay, floor, selected, onSelect, dimmed }: {
-  room: RoomSpec; live?: RoomLive; overlay: Overlay; floor: number; selected: boolean;
-  onSelect: (s: Selection | null) => void; dimmed: boolean;
+function RoomFloor({
+  room,
+  live,
+  overlay,
+  floor,
+  selected,
+  onSelect,
+  dimmed,
+  mode,
+  zone,
+  zoneMatch,
+}: {
+  room: RoomSpec;
+  live?: RoomLive;
+  overlay: Overlay;
+  floor: number;
+  selected: boolean;
+  onSelect: (s: Selection | null) => void;
+  dimmed: boolean;
+  mode: WorkMode;
+  zone?: ZoneId;
+  zoneMatch: boolean;
 }) {
   const mat = useRef<THREE.MeshStandardMaterial>(null);
   const [hover, setHover] = useState(false);
-  const color = overlayColor(overlay, room.id, live);
+
+  const targetColor = useMemo(() => {
+    if (mode === "network") {
+      const c = BP_FLOOR_BASE.clone();
+      if (zone) c.lerp(new THREE.Color(ZONE_COLOR[zone]), zoneMatch ? 0.28 : 0.13);
+      return c;
+    }
+    const base = overlayColor(overlay, room.id, live);
+    if (mode === "lab") base.multiplyScalar(0.84);
+    return base;
+  }, [mode, overlay, room.id, live, zone, zoneMatch]);
+
   const status = live?.status ?? "ok";
   const thick = floor === 0 ? 0.1 : 0.22;
-  useFrame(({ clock }) => {
+  useFrame(({ clock }, dt) => {
     if (!mat.current) return;
-    mat.current.color.lerp(color, 0.08);
+    const k = 1 - Math.exp(-dt * 5.5);
+    mat.current.color.lerp(targetColor, k);
     const pulse = status === "ok" ? 0 : 0.35 + 0.35 * Math.sin(clock.elapsedTime * 4);
     mat.current.emissive.set(status === "alert" ? "#ef4444" : status === "warning" ? "#f59e0b" : selected ? "#38bdf8" : "#ffffff");
     mat.current.emissiveIntensity = status !== "ok" ? pulse : selected ? 0.35 : hover ? 0.12 : dimmed ? 0 : 0;
@@ -247,6 +631,7 @@ function RoomFloor({ room, live, overlay, floor, selected, onSelect, dimmed }: {
   };
   return (
     <mesh position={[room.x + room.w / 2, -thick / 2, room.y + room.h / 2]} receiveShadow onClick={click}
+      userData={{ toneSkip: true }}
       onPointerOver={(e) => { e.stopPropagation(); setHover(true); document.body.style.cursor = "pointer"; }}
       onPointerOut={() => { setHover(false); document.body.style.cursor = ""; }}>
       <boxGeometry args={[room.w, thick, room.h]} />
@@ -262,7 +647,7 @@ function Wall({ w }: { w: WallSeg }) {
   const size = (h: number): [number, number, number] => horizontal ? [len + WALL_T, h, WALL_T] : [WALL_T, h, len + WALL_T];
   if (w.kind === "interior") {
     return (
-      <mesh position={[cx, WALL_HEIGHT / 2, cz]} castShadow receiveShadow>
+      <mesh position={[cx, WALL_HEIGHT / 2, cz]} castShadow receiveShadow userData={{ toneKind: "wall" }}>
         <boxGeometry args={size(WALL_HEIGHT)} />
         <meshStandardMaterial color="#f4f1ea" roughness={0.9} />
       </mesh>
@@ -333,7 +718,19 @@ function Railings() {
 }
 
 /** Radiator glow, room light and the people in it. */
-function RoomLife({ room, live, lightOn, walls }: { room: RoomSpec; live?: RoomLive; lightOn: boolean; walls: WallSeg[] }) {
+function RoomLife({
+  room,
+  live,
+  lightOn,
+  walls,
+  toneRef,
+}: {
+  room: RoomSpec;
+  live?: RoomLive;
+  lightOn: boolean;
+  walls: WallSeg[];
+  toneRef: { current: { net: number; lab: number } };
+}) {
   const rad = useRef<THREE.MeshStandardMaterial>(null);
   const light = useRef<THREE.PointLight>(null);
   const valve = live?.valve ?? 0;
@@ -342,7 +739,11 @@ function RoomLife({ room, live, lightOn, walls }: { room: RoomSpec; live?: RoomL
   useFrame((_, dt) => {
     const k = 1 - Math.exp(-dt * 3);
     if (rad.current) rad.current.emissiveIntensity += ((valve / 100) * 1.8 - rad.current.emissiveIntensity) * k;
-    if (light.current) light.current.intensity += ((lightOn ? 6 : 0) - light.current.intensity) * k;
+    if (light.current) {
+      const dimMul = 1 - toneRef.current.net * 0.75 - toneRef.current.lab * 0.25;
+      const targetInt = lightOn ? 6 * dimMul : 0;
+      light.current.intensity += (targetInt - light.current.intensity) * k;
+    }
   });
   let radiator = null;
   if (win && room.radiator_w > 0) {
@@ -353,7 +754,7 @@ function RoomLife({ room, live, lightOn, walls }: { room: RoomSpec; live?: RoomL
     const px = horizontal ? wx : wx + Math.sign(cx - wx) * inset;
     const pz = horizontal ? wz + Math.sign(cz - wz) * inset : wz;
     radiator = (
-      <mesh position={[px, 0.45, pz]} castShadow>
+      <mesh position={[px, 0.45, pz]} castShadow userData={{ toneSkip: true }}>
         <boxGeometry args={horizontal ? [len, 0.55, 0.08] : [0.08, 0.55, len]} />
         <meshStandardMaterial ref={rad} color="#f1f5f9" emissive="#ff7a1a" emissiveIntensity={0} />
       </mesh>
@@ -366,7 +767,7 @@ function RoomLife({ room, live, lightOn, walls }: { room: RoomSpec; live?: RoomL
       {radiator}
       <pointLight ref={light} position={[cx, 2.35, cz]} color="#ffd08a" intensity={0} distance={Math.max(room.w, room.h) * 1.4} decay={1.6} />
       {lightOn && (
-        <mesh position={[cx, 2.45, cz]}>
+        <mesh position={[cx, 2.45, cz]} userData={{ toneSkip: true }}>
           <sphereGeometry args={[0.12, 12, 8]} />
           <meshStandardMaterial color="#fff3c4" emissive="#ffd08a" emissiveIntensity={2} />
         </mesh>
@@ -404,7 +805,7 @@ function FrontDoor({ locked }: { locked: boolean }) {
         <boxGeometry args={[1.3, 2.1, 0.08]} />
         <meshStandardMaterial color="#5b3a24" roughness={0.6} />
       </mesh>
-      <mesh position={[12.2, 1.05, -0.06]}>
+      <mesh position={[12.2, 1.05, -0.06]} userData={{ toneSkip: true }}>
         <boxGeometry args={[0.08, 0.14, 0.04]} />
         <meshStandardMaterial color={locked ? "#22c55e" : "#f59e0b"} emissive={locked ? "#22c55e" : "#f59e0b"} emissiveIntensity={1.5} />
       </mesh>
@@ -458,25 +859,51 @@ function ThreatRing() {
   );
 }
 
-function DevicePin({ spec, house, snapshot, selected, onSelect }: {
-  spec: DeviceSpec; house: House; snapshot: Snapshot | null; selected: boolean; onSelect: (s: Selection) => void;
+function DevicePin({
+  spec,
+  house,
+  snapshot,
+  selected,
+  dimmed = false,
+  blockedHighlight = false,
+  onSelect,
+}: {
+  spec: DeviceSpec;
+  house: House;
+  snapshot: Snapshot | null;
+  selected: boolean;
+  dimmed?: boolean;
+  blockedHighlight?: boolean;
+  onSelect: (s: Selection) => void;
 }) {
   const st = snapshot?.devices[spec.id];
   const p = devicePosition(spec, house);
   const active = isActive(spec, st);
   const threat = snapshot?.security?.active.some((a) => a.device === spec.id) ?? false;
+  const alertColor = threat || blockedHighlight ? "#ef4444" : ZONE_COLOR[spec.zone];
+  const emissiveIntensity = dimmed ? 0.2 : threat ? 3 : blockedHighlight ? 2.6 : active ? 2.2 : 0.6;
+
   return (
     <group position={p}>
       <mesh>
-        <sphereGeometry args={[selected ? 0.13 : 0.09, 14, 10]} />
-        <meshStandardMaterial color={threat ? "#ef4444" : ZONE_COLOR[spec.zone]} emissive={threat ? "#ef4444" : ZONE_COLOR[spec.zone]}
-          emissiveIntensity={threat ? 3 : active ? 2.2 : 0.6} />
+        <sphereGeometry args={[selected ? 0.13 : blockedHighlight ? 0.115 : 0.09, 14, 10]} />
+        <meshStandardMaterial
+          key={dimmed ? "dim" : "lit"}
+          color={alertColor}
+          emissive={alertColor}
+          emissiveIntensity={emissiveIntensity}
+          transparent={dimmed}
+          opacity={dimmed ? 0.3 : 1}
+        />
       </mesh>
       {threat && <ThreatRing />}
       <Html position={[0, 0.42, 0]} center distanceFactor={13} zIndexRange={[20, 11]}>
-        <button className={`pin ${active ? "active" : ""} ${selected ? "selected" : ""} ${st?.online === false ? "offline" : ""} ${threat ? "threat" : ""}`}
-          style={{ borderColor: ZONE_COLOR[spec.zone] }} title={`${spec.name}: ${summary(spec, st)}`}
-          onClick={(e) => { e.stopPropagation(); onSelect({ type: "device", id: spec.id }); }}>
+        <button
+          className={`pin ${active ? "active" : ""} ${selected ? "selected" : ""} ${st?.online === false ? "offline" : ""} ${threat ? "threat" : ""} ${dimmed ? "dimmed" : ""} ${blockedHighlight ? "blocked-hit" : ""}`}
+          style={{ borderColor: blockedHighlight ? "#ef4444" : ZONE_COLOR[spec.zone] }}
+          title={`${spec.name}: ${summary(spec, st)}`}
+          onClick={(e) => { e.stopPropagation(); onSelect({ type: "device", id: spec.id }); }}
+        >
           {ICONS[spec.kind] ?? "•"}
         </button>
       </Html>
