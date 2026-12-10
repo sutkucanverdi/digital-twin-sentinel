@@ -72,26 +72,28 @@ export function NetworkView({ house, snapshot, onSelectDevice }: {
       <div className="row">
         <section className="card">
           <div className="card-head"><h2>Firewall policy</h2><span className="muted small">default deny · row → column</span></div>
-          <table className="matrix">
-            <thead>
-              <tr><th />{net.matrix.cols.map((c) => <th key={c}>{zoneName(c)}</th>)}</tr>
-            </thead>
-            <tbody>
-              {net.matrix.rows.map((r) => (
-                <tr key={r}>
-                  <th style={{ color: ZONE_COLOR[r as ZoneId] }}>{zoneName(r)}</th>
-                  {net.matrix.cols.map((c) => {
-                    const cell = net.matrix.cells[r][c];
-                    return (
-                      <td key={c} className={cell.allow ? "allow" : "deny"} title={cell.note}>
-                        {cell.allow ? cell.services.join(" ") || "✓" : "✕"}
-                      </td>
-                    );
-                  })}
-                </tr>
-              ))}
-            </tbody>
-          </table>
+          <div className="table-scroll">
+            <table className="matrix">
+              <thead>
+                <tr><th />{net.matrix.cols.map((c) => <th key={c}>{zoneName(c)}</th>)}</tr>
+              </thead>
+              <tbody>
+                {net.matrix.rows.map((r) => (
+                  <tr key={r}>
+                    <th style={{ color: ZONE_COLOR[r as ZoneId] }}>{zoneName(r)}</th>
+                    {net.matrix.cols.map((c) => {
+                      const cell = net.matrix.cells[r][c];
+                      return (
+                        <td key={c} className={cell.allow ? "allow" : "deny"} title={cell.note}>
+                          {cell.allow ? cell.services.join(" ") || "✓" : "✕"}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
           <p className="muted small">Hover a cell for the reason. IoT → IoT is blocked by client isolation; nothing from the internet can open a connection in (remote access goes over a VPN).</p>
         </section>
 

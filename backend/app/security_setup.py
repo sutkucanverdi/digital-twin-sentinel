@@ -43,7 +43,7 @@ def make_certificates(out: Path) -> None:
     pkcs8 = serialization.PrivateFormat.PKCS8
 
     ca_key = ec.generate_private_key(ec.SECP256R1())
-    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Smart Home Twin local CA")])
+    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Digital Twin Sentinel local CA")])
     ca = (x509.CertificateBuilder().subject_name(ca_name).issuer_name(ca_name)
           .public_key(ca_key.public_key()).serial_number(x509.random_serial_number())
           .not_valid_before(now - dt.timedelta(minutes=5)).not_valid_after(now + dt.timedelta(days=730))

@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { ICONS, isActive, summary, ZONE_COLOR } from "../devices";
 import { humidityColor, powerColor, residualColor, temperatureColor } from "../format";
-import type { DeviceSpec, House, RoomLive, RoomSpec, Snapshot, Selection } from "../types";
+import type { DeviceSpec, House, RoomLive, RoomSpec, Snapshot, Selection, ZoneFilter } from "../types";
 import { Flows } from "./Flows";
 import { Car, FurnitureFloor, Person } from "./Furniture";
 import { deviceFloor, devicePosition } from "./placement";
@@ -57,6 +57,7 @@ interface Props {
   overlay: Overlay;
   layers: Layers;
   focusKey: number;
+  zoneFilter?: ZoneFilter;
 }
 
 export function House3D(props: Props) {

@@ -1,4 +1,4 @@
-# Smart Home Digital Twin
+# Digital Twin Sentinel
 
 A live digital twin of a **detached duplex with a garage**: 3 bedrooms (the master with an ensuite), a
 study that doubles as the gaming room, a gym, a garden and a roof terrace over the garage. The garage holds

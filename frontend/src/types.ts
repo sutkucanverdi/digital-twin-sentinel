@@ -228,3 +228,6 @@ export interface ForecastResponse {
 
 /** What is selected in the 3D house. */
 export type Selection = { type: "room" | "device"; id: string };
+
+export type WorkMode = "home" | "network" | "lab";
+export type ZoneFilter = "all" | ZoneId | "blocked";

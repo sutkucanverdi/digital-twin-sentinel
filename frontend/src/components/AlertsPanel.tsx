@@ -1,48 +1,121 @@
-import { fmtDuration, fmtPower, fmtTime } from "../format";
+import { useState } from "react";
 import { ICONS } from "../devices";
+import { fmtDuration, fmtPower, fmtTime } from "../format";
 import type { Alert, House, Selection } from "../types";
 
-function icon(a: Alert, house: House) {
+function isThreat(a: Alert): boolean {
+  return a.kind.startsWith("ids_") || a.kind === "forged_command";
+}
+
+function alertIcon(a: Alert, house: House): string {
+  if (isThreat(a)) return "🛡 ";
   if (a.diagnosis === "window") return "🪟 ";
   if (a.diagnosis === "radiator") return "♨ ";
   if (a.device) return `${ICONS[house.devices.find((d) => d.id === a.device)?.kind ?? ""] ?? "•"} `;
   return "";
 }
 
-export function AlertsPanel({ alerts, house, now, onSelect, compact = false }: {
+export function AlertsPanel({ alerts, threats = [], house, now, onSelect }: {
   alerts: Alert[];
+  threats?: Alert[];
   house: House;
   now: number | null;
   onSelect: (s: Selection) => void;
-  compact?: boolean;
 }) {
-  const names: Record<string, string> = { outdoor: "Outdoors", ...Object.fromEntries(house.rooms.map((r) => [r.id, r.name])) };
-  const active = alerts.filter((a) => a.resolved_at == null);
-  const resolved = alerts.filter((a) => a.resolved_at != null).slice(0, compact ? 2 : 8);
+  const [open, setOpen] = useState(false);
+
+  const names: Record<string, string> = {
+    outdoor: "Outdoors",
+    network: "Network",
+    ...Object.fromEntries(house.rooms.map((r) => [r.id, r.name])),
+  };
+
+  // Deduplicate alerts and security threats by id.
+  const byId = new Map<number, Alert>();
+  for (const a of alerts) byId.set(a.id, a);
+  for (const t of threats) byId.set(t.id, t);
+  const combined = [...byId.values()];
+
+  const activeAll = combined.filter((a) => a.resolved_at == null);
+  const threatIds = new Set(threats.map((t) => t.id));
+  const activeThreats = activeAll.filter((a) => threatIds.has(a.id) || isThreat(a));
+  const activeOther = activeAll.filter((a) => !threatIds.has(a.id) && !isThreat(a));
+  const resolved = combined.filter((a) => a.resolved_at != null).slice(0, 4);
+
+  const totalActive = activeAll.length;
+  const hasCritical = activeThreats.length > 0 || activeAll.some((a) => a.severity === "critical");
+  const badgeTone = totalActive === 0 ? "ok" : hasCritical ? "critical" : "warning";
+
+  const badgeText = (() => {
+    if (totalActive === 0) return "✓ All systems normal · 0 threats";
+    const parts: string[] = [];
+    if (activeOther.length > 0) parts.push(`${activeOther.length} ${activeOther.length === 1 ? "alert" : "alerts"}`);
+    if (activeThreats.length > 0) parts.push(`${activeThreats.length} ${activeThreats.length === 1 ? "threat" : "threats"}`);
+    else parts.push("0 threats");
+    return parts.join(" · ");
+  })();
+
+  const pickTarget = (a: Alert): Selection => {
+    if (a.device) {
+      const known = house.devices.some((d) => d.id === a.device);
+      return { type: "device", id: known ? a.device : "router" };
+    }
+    return { type: "room", id: a.room };
+  };
+
   return (
-    <section className={`card alerts ${compact ? "compact" : ""}`}>
-      <div className="card-head">
-        <h2>Twin alerts</h2>
-        <span className={`pill ${active.length ? "warning" : "ok"}`}>{active.length ? `${active.length} active` : "All clear"}</span>
-      </div>
-      {alerts.length === 0 && <p className="muted">No anomalies detected yet. Try injecting a fault in the Scenario Lab.</p>}
-      <ul>
-        {[...active, ...resolved].map((a) => (
-          <li key={a.id} className={`alert ${a.resolved_at != null ? "resolved" : a.severity}`} onClick={() => onSelect(a.device ? { type: "device", id: a.device } : { type: "room", id: a.room })}>
-            <div className="alert-top">
-              <b>{icon(a, house)}{a.title}</b>
-              <span className="muted">{names[a.room]} · {fmtTime(a.started_at)}</span>
-            </div>
-            <p>{a.detail}</p>
+    <div className="status-widget">
+      {open && (
+        <section className="status-popover glass" aria-label="Twin alerts list">
+          <div className="status-popover-head">
+            <b>System alerts</b>
             <span className="muted small">
-              {a.magnitude_w != null && <>~{fmtPower(a.magnitude_w)} unexplained · </>}
-              {a.resolved_at != null
-                ? `resolved after ${fmtDuration(a.resolved_at - a.started_at)}`
-                : now ? `active for ${fmtDuration(now - a.started_at)}` : ""}
+              {totalActive > 0 ? `${totalActive} active` : "All clear"}
             </span>
-          </li>
-        ))}
-      </ul>
-    </section>
+          </div>
+          {activeAll.length === 0 && resolved.length === 0 ? (
+            <p className="muted small status-empty">
+              No anomalies or threats detected. Try starting a fault or attack in Scenario Lab.
+            </p>
+          ) : (
+            <ul className="status-list">
+              {[...activeAll, ...resolved].map((a) => (
+                <li
+                  key={a.id}
+                  className={`alert ${a.resolved_at != null ? "resolved" : a.severity}`}
+                  onClick={() => onSelect(pickTarget(a))}
+                >
+                  <div className="alert-top">
+                    <b>{alertIcon(a, house)}{a.title}</b>
+                    <span className="muted">
+                      {names[a.room] ?? a.room} · {fmtTime(a.started_at)}
+                    </span>
+                  </div>
+                  <p>{a.detail}</p>
+                  <span className="muted small">
+                    {a.magnitude_w != null && <>~{fmtPower(a.magnitude_w)} unexplained · </>}
+                    {a.resolved_at != null
+                      ? `resolved after ${fmtDuration(a.resolved_at - a.started_at)}`
+                      : now ? `active for ${fmtDuration(now - a.started_at)}` : ""}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
+
+      <button
+        type="button"
+        className={`status-badge glass ${badgeTone} ${totalActive > 0 ? "pulsing" : ""}`}
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        title="Click to show or hide alert details"
+      >
+        {totalActive > 0 && <span className="status-dot" aria-hidden="true" />}
+        <span>{badgeText}</span>
+        <span className="status-chevron" aria-hidden="true">{open ? "▾" : "▴"}</span>
+      </button>
+    </div>
   );
 }

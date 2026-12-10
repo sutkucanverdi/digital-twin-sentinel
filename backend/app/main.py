@@ -108,7 +108,7 @@ async def lifespan(app: FastAPI):
     svc.bus.close()
 
 
-app = FastAPI(title="Smart Home Digital Twin", lifespan=lifespan)
+app = FastAPI(title="Digital Twin Sentinel", lifespan=lifespan)
 
 
 # --- REST ---------------------------------------------------------------------
