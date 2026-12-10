@@ -13,6 +13,24 @@ const CALM_COLOR = new THREE.Color("#10b981");
 const ALERT_COLOR = new THREE.Color("#ef4444");
 const DOME_RADIUS = 0.9;
 
+function updateRipple(
+  mesh: THREE.Mesh | null,
+  mat: THREE.MeshBasicMaterial | null,
+  offset: number,
+  t: number,
+  a: number,
+) {
+  if (!mesh || !mat) return;
+  if (a < 0.02) {
+    mesh.visible = false;
+    return;
+  }
+  mesh.visible = true;
+  const u = (t * 0.85 + offset) % 1;
+  mesh.scale.setScalar(1 + u * 1.55);
+  mat.opacity = 0.72 * (1 - u) * a;
+}
+
 export function Firewall({ position, offsets, floor, blocking }: {
   position: [number, number, number];
   offsets: { current: [number, number, number][] };
@@ -78,21 +96,8 @@ export function Firewall({ position, offsets, floor, blocking }: {
     }
 
     // Expanding ripple rings while blocking continues.
-    const ripples: [THREE.Mesh | null, THREE.MeshBasicMaterial | null, number][] = [
-      [ripple0Ref.current, ripple0MatRef.current, 0],
-      [ripple1Ref.current, ripple1MatRef.current, 0.5],
-    ];
-    for (const [mesh, mat, offset] of ripples) {
-      if (!mesh || !mat) continue;
-      if (a < 0.02) {
-        mesh.visible = false;
-        continue;
-      }
-      mesh.visible = true;
-      const u = (t * 0.85 + offset) % 1;
-      mesh.scale.setScalar(1 + u * 1.55);
-      mat.opacity = 0.72 * (1 - u) * a;
-    }
+    updateRipple(ripple0Ref.current, ripple0MatRef.current, 0, t, a);
+    updateRipple(ripple1Ref.current, ripple1MatRef.current, 0.5, t, a);
   });
 
   return (

@@ -26,6 +26,7 @@ const THREAT = new THREE.Color("#f43f5e");
 const DENY = new THREE.Color("#ef4444");
 const IMPACT_COLOR = new THREE.Color("#ff6b6b");
 const SPEED = 0.32; // path fractions per second
+const HIDDEN_HTML_STYLE = { display: "none", pointerEvents: "none" } as const;
 
 interface Path {
   points: { device?: string; fixed?: THREE.Vector3 }[];
@@ -63,6 +64,14 @@ export function Flows({ house, flows, offsets, upperVisible, threats, zoneFilter
   const impactMesh = useRef<THREE.InstancedMesh>(null);
 
   const byId = useMemo(() => Object.fromEntries(house.devices.map((d) => [d.id, d])), [house]);
+  const posById = useMemo(() => {
+    const map: Record<string, { x: number; y: number; z: number; floor: number }> = {};
+    for (const d of house.devices) {
+      const [x, y, z] = devicePosition(d, house);
+      map[d.id] = { x, y, z, floor: deviceFloor(d, house) };
+    }
+    return map;
+  }, [house]);
   const threatKey = [...threats].sort().join();
   const selectedDevice = selected?.type === "device" ? selected.id : null;
 
@@ -150,13 +159,11 @@ export function Flows({ house, flows, offsets, upperVisible, threats, zoneFilter
 
   const pos = (p: Path["points"][number], out: THREE.Vector3): boolean => {
     if (p.fixed) { out.copy(p.fixed); return true; }
-    const d = byId[p.device!];
-    if (!d) return false;
-    const f = deviceFloor(d, house);
-    if (f === 1 && !upperVisible) return false;
-    const [x, y, z] = devicePosition(d, house);
-    const o = offsets.current[f];
-    out.set(x + o[0], y + o[1], z + o[2]);
+    const dp = posById[p.device!];
+    if (!dp) return false;
+    if (dp.floor === 1 && !upperVisible) return false;
+    const o = offsets.current[dp.floor];
+    out.set(dp.x + o[0], dp.y + o[1], dp.z + o[2]);
     return true;
   };
 
@@ -177,8 +184,8 @@ export function Flows({ house, flows, offsets, upperVisible, threats, zoneFilter
     if (st.paths !== paths || st.upper !== upperVisible || moved) {
       st.paths = paths;
       st.upper = upperVisible;
-      st.o0 = [o0[0], o0[1], o0[2]];
-      st.o1 = [o1[0], o1[1], o1[2]];
+      st.o0[0] = o0[0]; st.o0[1] = o0[1]; st.o0[2] = o0[2];
+      st.o1[0] = o1[0]; st.o1[1] = o1[1]; st.o1[2] = o1[2];
 
       const fPos = focusArcGeo.attributes.position as THREE.BufferAttribute;
       const fCol = focusArcGeo.attributes.color as THREE.BufferAttribute;
@@ -355,26 +362,24 @@ export function Flows({ house, flows, offsets, upperVisible, threats, zoneFilter
         />
       </instancedMesh>
 
-      {anyWan && (
-        <group position={INTERNET}>
-          <mesh>
-            <icosahedronGeometry args={[0.7, 1]} />
-            <meshStandardMaterial color="#64748b" emissive="#38bdf8" emissiveIntensity={0.4} wireframe />
-          </mesh>
-          <Html center position={[0, 1.2, 0]} distanceFactor={18} zIndexRange={[25, 21]}><span className="net-tag">🌐 Internet</span></Html>
-        </group>
-      )}
-      {rogue && (
-        <group position={ROGUE}>
-          <mesh>
-            <octahedronGeometry args={[0.28]} />
-            <meshStandardMaterial color="#ef4444" emissive="#ef4444" emissiveIntensity={2} />
-          </mesh>
-          <Html center position={[0, 0.8, 0]} distanceFactor={16} zIndexRange={[25, 21]}>
-            <span className="net-tag rogue">❓ Unknown device {rogue.src.slice(8)}</span>
-          </Html>
-        </group>
-      )}
+      <group position={INTERNET} visible={anyWan} userData={{ dynamic: true }}>
+        <mesh>
+          <icosahedronGeometry args={[0.7, 1]} />
+          <meshStandardMaterial color="#64748b" emissive="#38bdf8" emissiveIntensity={0.4} wireframe />
+        </mesh>
+        <Html center position={[0, 1.2, 0]} distanceFactor={18} zIndexRange={[25, 21]} style={anyWan ? undefined : HIDDEN_HTML_STYLE}>
+          {anyWan ? <span className="net-tag">🌐 Internet</span> : null}
+        </Html>
+      </group>
+      <group position={ROGUE} visible={Boolean(rogue)} userData={{ dynamic: true }}>
+        <mesh>
+          <octahedronGeometry args={[0.28]} />
+          <meshStandardMaterial color="#ef4444" emissive="#ef4444" emissiveIntensity={2} />
+        </mesh>
+        <Html center position={[0, 0.8, 0]} distanceFactor={16} zIndexRange={[25, 21]} style={rogue ? undefined : HIDDEN_HTML_STYLE}>
+          {rogue ? <span className="net-tag rogue">❓ Unknown device {rogue.src.slice(8)}</span> : null}
+        </Html>
+      </group>
       {routerPos && (
         <Firewall position={routerPos} offsets={offsets} floor={routerFloor} blocking={anyDenied} />
       )}

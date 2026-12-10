@@ -1,14 +1,15 @@
-import { CameraControls, Html } from "@react-three/drei";
-import { Canvas, useFrame, type ThreeEvent } from "@react-three/fiber";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { CameraControls, Html, PerformanceMonitor } from "@react-three/drei";
+import { Canvas, useFrame, useThree, type ThreeEvent } from "@react-three/fiber";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { ICONS, isActive, summary, ZONE_COLOR } from "../devices";
 import { humidityColor, powerColor, residualColor, temperatureColor } from "../format";
 import type { DeviceSpec, House, RoomLive, RoomSpec, Selection, Snapshot, WorkMode, ZoneFilter, ZoneId } from "../types";
 import { Flows } from "./Flows";
-import { PERF_ENABLED, PerfProbe } from "./PerfProbe";
-import { Car, FurnitureFloor, Person } from "./Furniture";
+import { Car, FurnitureFloor, Person, RackLeds } from "./Furniture";
 import { FLOOR_HEIGHT, WALL_HEIGHT, WALL_T, wallsForFloor, type WallSeg } from "./geometry";
+import { useMergedStatic } from "./mergeStatic";
+import { PERF_ENABLED, PerfProbe } from "./PerfProbe";
 import { deviceFloor, devicePosition } from "./placement";
 
 export type FloorView = "ground" | "upper" | "exploded";
@@ -41,12 +42,12 @@ const KEY_PIN_KINDS = new Set([
   "smoke", "leak", "router", "hub",
 ]);
 
-// Reusable colours for zero-allocation mode-tone lerping.
+// Reusable colours for zero-allocation mode-tone & emissive updates.
 const BG_DAY_HOME = new THREE.Color("#1a2436");
 const BG_NIGHT_HOME = new THREE.Color("#0b1120");
 const BG_DAY_LAB = new THREE.Color("#111927");
 const BG_NIGHT_LAB = new THREE.Color("#070c17");
-const BG_NETWORK = new THREE.Color("#060c18");
+const BG_NETWORK = new THREE.Color("#0d182b");
 const SUN_DAY = new THREE.Color("#fff4e0");
 const SUN_NIGHT = new THREE.Color("#9db4ff");
 const SUN_NET = new THREE.Color("#93c5fd");
@@ -55,13 +56,63 @@ const AMBIENT_NET = new THREE.Color("#94b8e8");
 const HEMI_SKY_HOME = new THREE.Color("#dbeafe");
 const HEMI_SKY_NET = new THREE.Color("#60a5fa");
 const HEMI_GND_HOME = new THREE.Color("#3f3a33");
-const HEMI_GND_NET = new THREE.Color("#0f172a");
+const HEMI_GND_NET = new THREE.Color("#182640");
 const WALL_BP_EMISSIVE = new THREE.Color("#1e3a5f");
-const BP_FLOOR_BASE = new THREE.Color("#121c2e");
+const BP_FLOOR_BASE = new THREE.Color("#1a2842");
+
+const EMISSIVE_ALERT = new THREE.Color("#ef4444");
+const EMISSIVE_WARN = new THREE.Color("#f59e0b");
+const EMISSIVE_SEL = new THREE.Color("#38bdf8");
+const EMISSIVE_HOVER = new THREE.Color("#ffffff");
 
 const _tmpColor = new THREE.Color();
 const _tmpBp = new THREE.Color();
 const _tmpLab = new THREE.Color();
+const _seenMats = new Set<THREE.Material>();
+
+const PIN_SPHERE_GEO = new THREE.SphereGeometry(1, 14, 10);
+const LIGHT_BULB_GEO = new THREE.SphereGeometry(0.12, 12, 8);
+const LIGHT_POOL_GEO = new THREE.PlaneGeometry(1, 1);
+const LIGHT_POOL_MAX_OPACITY = 0.52;
+const NOOP_RAYCAST: THREE.Object3D["raycast"] = () => null;
+const HIDDEN_HTML_STYLE = { display: "none", pointerEvents: "none" } as const;
+
+let _lightPoolTexture: THREE.CanvasTexture | null = null;
+function getLightPoolTexture(): THREE.CanvasTexture | null {
+  if (_lightPoolTexture) return _lightPoolTexture;
+  if (typeof document === "undefined") return null;
+  const size = 128;
+  const canvas = document.createElement("canvas");
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+  const half = size / 2;
+  const grad = ctx.createRadialGradient(half, half, 0, half, half, half);
+  grad.addColorStop(0, "rgba(255, 208, 138, 1)");
+  grad.addColorStop(0.35, "rgba(255, 208, 138, 0.82)");
+  grad.addColorStop(0.68, "rgba(255, 208, 138, 0.38)");
+  grad.addColorStop(0.9, "rgba(255, 208, 138, 0.09)");
+  grad.addColorStop(1, "rgba(255, 208, 138, 0)");
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, size, size);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  _lightPoolTexture = tex;
+  return tex;
+}
+
+let _nextHouseKey = 1;
+const _houseKeys = new WeakMap<House, number>();
+function houseKey(h: House): number {
+  let k = _houseKeys.get(h);
+  if (k === undefined) {
+    k = _nextHouseKey++;
+    _houseKeys.set(h, k);
+  }
+  return k;
+}
 
 interface BaseTone {
   color: THREE.Color;
@@ -72,63 +123,73 @@ interface BaseTone {
   depthWrite: boolean;
 }
 
+function applyToneToMaterial(mat: THREE.Material, isWall: boolean, net: number, lab: number) {
+  if (!(mat instanceof THREE.MeshStandardMaterial)) return;
+  if (mat.userData?.toneSkip) return;
+  if (_seenMats.has(mat)) return;
+  _seenMats.add(mat);
+
+  let base = mat.userData.baseTone as BaseTone | undefined;
+  if (!base) {
+    base = {
+      color: mat.color.clone(),
+      emissive: mat.emissive.clone(),
+      emissiveIntensity: mat.emissiveIntensity,
+      opacity: mat.opacity,
+      transparent: mat.transparent,
+      depthWrite: mat.depthWrite,
+    };
+    mat.userData.baseTone = base;
+  }
+
+  // Compute lifted desaturated cool blueprint shade from luminance so dark foliage stays visible.
+  const lum = base.color.r * 0.299 + base.color.g * 0.587 + base.color.b * 0.114;
+  _tmpBp.setRGB(lum * 0.42 + 0.065, lum * 0.54 + 0.105, lum * 0.7 + 0.17);
+  _tmpLab.copy(base.color).multiplyScalar(0.84);
+
+  _tmpColor.copy(base.color).lerp(_tmpLab, lab).lerp(_tmpBp, net);
+  mat.color.copy(_tmpColor);
+
+  if (isWall) {
+    mat.emissive.copy(base.emissive).lerp(WALL_BP_EMISSIVE, net);
+    mat.emissiveIntensity = THREE.MathUtils.lerp(base.emissiveIntensity, 0.26, net);
+    const wantTransparent = base.transparent || net > 0.01;
+    if (mat.transparent !== wantTransparent) {
+      mat.transparent = wantTransparent;
+      mat.needsUpdate = true;
+    }
+    mat.opacity = THREE.MathUtils.lerp(base.opacity, 0.36, net);
+    mat.depthWrite = base.transparent ? base.depthWrite : net < 0.05;
+  } else if (base.transparent) {
+    mat.opacity = THREE.MathUtils.lerp(base.opacity, base.opacity * 0.72, net);
+  }
+  // Non-wall opaque materials stay opaque (no transparent=true or needsUpdate churn).
+}
+
+function walkTone(obj: THREE.Object3D, net: number, lab: number) {
+  if (obj.userData?.toneSkip) return;
+  if (obj instanceof THREE.Mesh) {
+    const isWall = obj.userData?.toneKind === "wall";
+    if (Array.isArray(obj.material)) {
+      for (let i = 0; i < obj.material.length; i++) {
+        applyToneToMaterial(obj.material[i], isWall, net, lab);
+      }
+    } else if (obj.material) {
+      applyToneToMaterial(obj.material, isWall, net, lab);
+    }
+  }
+  const children = obj.children;
+  for (let i = 0; i < children.length; i++) {
+    walkTone(children[i], net, lab);
+  }
+}
+
 /** Smoothly desaturates and dims architectural meshes according to mode weights. */
 function applyToneToGroup(root: THREE.Object3D | null, net: number, lab: number) {
   if (!root) return;
-  root.traverse((obj) => {
-    if (obj.userData?.toneSkip) return;
-    if (!(obj instanceof THREE.Mesh)) return;
-    const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
-    const isWall = obj.userData?.toneKind === "wall";
-
-    for (const mat of mats) {
-      if (!(mat instanceof THREE.MeshStandardMaterial)) continue;
-      if (mat.userData?.toneSkip) continue;
-
-      let base = mat.userData.baseTone as BaseTone | undefined;
-      if (!base) {
-        base = {
-          color: mat.color.clone(),
-          emissive: mat.emissive.clone(),
-          emissiveIntensity: mat.emissiveIntensity,
-          opacity: mat.opacity,
-          transparent: mat.transparent,
-          depthWrite: mat.depthWrite,
-        };
-        mat.userData.baseTone = base;
-      }
-
-      // Compute desaturated cool blueprint shade from luminance.
-      const lum = base.color.r * 0.299 + base.color.g * 0.587 + base.color.b * 0.114;
-      _tmpBp.setRGB(lum * 0.34 + 0.04, lum * 0.44 + 0.07, lum * 0.58 + 0.12);
-      _tmpLab.copy(base.color).multiplyScalar(0.84);
-
-      _tmpColor.copy(base.color).lerp(_tmpLab, lab).lerp(_tmpBp, net);
-      mat.color.copy(_tmpColor);
-
-      if (isWall) {
-        mat.emissive.copy(base.emissive).lerp(WALL_BP_EMISSIVE, net);
-        mat.emissiveIntensity = THREE.MathUtils.lerp(base.emissiveIntensity, 0.24, net);
-        const wantTransparent = base.transparent || net > 0.01;
-        if (mat.transparent !== wantTransparent) {
-          mat.transparent = wantTransparent;
-          mat.needsUpdate = true;
-        }
-        mat.opacity = THREE.MathUtils.lerp(base.opacity, 0.36, net);
-        mat.depthWrite = base.transparent ? base.depthWrite : net < 0.05;
-      } else if (base.transparent) {
-        mat.opacity = THREE.MathUtils.lerp(base.opacity, base.opacity * 0.72, net);
-      } else {
-        const wantTransparent = net > 0.02;
-        if (mat.transparent !== wantTransparent) {
-          mat.transparent = wantTransparent;
-          mat.needsUpdate = true;
-        }
-        mat.opacity = THREE.MathUtils.lerp(1, 0.76, net);
-        mat.depthWrite = true;
-      }
-    }
-  });
+  _seenMats.clear();
+  walkTone(root, net, lab);
+  _seenMats.clear();
 }
 
 /** "hsl(215 65% 42%)" (CSS4) → a THREE colour. */
@@ -160,9 +221,19 @@ interface Props {
 }
 
 export function House3D(props: Props) {
+  const [dpr, setDpr] = useState<[number, number]>([1, 1.5]);
   return (
-    <Canvas shadows camera={{ position: [25, 21, 27], fov: 38, near: 0.5, far: 300 }} dpr={[1, 2]}
-      onPointerMissed={() => props.onSelect(null)}>
+    <Canvas
+      shadows
+      camera={{ position: [25, 21, 27], fov: 38, near: 0.5, far: 300 }}
+      dpr={dpr}
+      gl={{ powerPreference: "high-performance", antialias: true }}
+      onPointerMissed={() => props.onSelect(null)}
+    >
+      <PerformanceMonitor
+        onDecline={() => setDpr([1, 1])}
+        onIncline={() => setDpr([1, 1.5])}
+      />
       <Scene {...props} />
       {PERF_ENABLED && <PerfProbe />}
     </Canvas>
@@ -182,6 +253,7 @@ function Scene({
   mode = "home",
   allPins = false,
 }: Props) {
+  const gl = useThree((s) => s.gl);
   const offsets = useRef<V3[]>(FLOOR_TARGETS[view].map((v) => [...v] as V3));
   const groups = [useRef<THREE.Group>(null), useRef<THREE.Group>(null)];
   const archRefs = [useRef<THREE.Group>(null), useRef<THREE.Group>(null)];
@@ -195,26 +267,82 @@ function Scene({
   const sun = useRef<THREE.DirectionalLight>(null);
   const hemi = useRef<THREE.HemisphereLight>(null);
 
+  // Stabilise onSelect so memoised labels/pins never re-render due to inline callbacks.
+  const onSelectRef = useRef(onSelect);
+  onSelectRef.current = onSelect;
+  const stableOnSelect = useCallback((s: Selection | null) => {
+    onSelectRef.current(s);
+  }, []);
+
+  // Demand-driven shadow updates: disable autoUpdate and refresh on movement + 1 s safety tick.
+  const shadowDirtyRef = useRef(true);
+  const lastShadowSunPos = useRef(new THREE.Vector3(Infinity, Infinity, Infinity));
+  const lastShadowRefresh = useRef(-Infinity);
+
+  useEffect(() => {
+    gl.shadowMap.autoUpdate = false;
+    gl.shadowMap.needsUpdate = true;
+    shadowDirtyRef.current = true;
+    return () => {
+      gl.shadowMap.autoUpdate = true;
+    };
+  }, [gl]);
+
   // Smoothly interpolated mode weights (~0.6 s transition).
   const toneRef = useRef({ net: mode === "network" ? 1 : 0, lab: mode === "lab" ? 1 : 0 });
   const lastToneApplied = useRef({ net: -1, lab: -1 });
   const bgTarget = useMemo(() => new THREE.Color(), []);
   const sunTarget = useMemo(() => new THREE.Color(), []);
 
+  const handleStaticMerged = useCallback(() => {
+    lastToneApplied.current.net = -1;
+    shadowDirtyRef.current = true;
+  }, []);
+
   const ts = snapshot?.ts ?? null;
   const irradiance = snapshot?.outdoor.irradiance ?? 0;
 
+  // Refresh shadows immediately if occupant counts change.
+  const peopleSig = useMemo(() => {
+    const rooms = snapshot?.rooms;
+    if (!rooms) return "";
+    let s = "";
+    for (let i = 0; i < house.rooms.length; i++) {
+      const r = house.rooms[i];
+      s += `${rooms[r.id]?.people ?? 0},`;
+    }
+    return s;
+  }, [snapshot?.rooms, house.rooms]);
+
+  useEffect(() => {
+    shadowDirtyRef.current = true;
+  }, [peopleSig, view]);
+
   // Smoothly move the floors, sun, and mode tone.
-  useFrame((_, dt) => {
+  useFrame(({ clock }, dt) => {
     const target = FLOOR_TARGETS[view];
     const k = 1 - Math.exp(-dt * 4);
-    target.forEach((t, i) => {
+    let floorsMoving = false;
+    for (let i = 0; i < target.length; i++) {
+      const t = target[i];
       const o = offsets.current[i];
-      for (let a = 0; a < 3; a++) o[a] += (t[a] - o[a]) * k;
+      for (let a = 0; a < 3; a++) {
+        const diff = t[a] - o[a];
+        if (Math.abs(diff) > 0.001) {
+          o[a] += diff * k;
+          if (Math.abs(t[a] - o[a]) > 0.005) floorsMoving = true;
+        } else {
+          o[a] = t[a];
+        }
+      }
       groups[i].current?.position.set(o[0], o[1], o[2]);
-    });
+    }
     const vis = offsets.current[1][1] < HIDDEN_Y - 1;
-    if (vis !== upperVisible) setUpperVisible(vis);
+    if (vis !== upperVisible) {
+      setUpperVisible(vis);
+      shadowDirtyRef.current = true;
+    }
+    if (floorsMoving) shadowDirtyRef.current = true;
 
     // Smoothly lerp scene tone weights over ~0.6 s.
     const tk = 1 - Math.exp(-dt * 5.5);
@@ -238,7 +366,7 @@ function Scene({
 
     // Ambient & hemisphere lighting.
     if (ambientRef.current) {
-      const ambTarget = THREE.MathUtils.lerp(THREE.MathUtils.lerp(0.35, 0.27, lab), 0.24, net);
+      const ambTarget = THREE.MathUtils.lerp(THREE.MathUtils.lerp(0.35, 0.27, lab), 0.3, net);
       ambientRef.current.intensity = THREE.MathUtils.lerp(ambientRef.current.intensity, ambTarget, tk);
       ambientRef.current.color.copy(AMBIENT_HOME).lerp(AMBIENT_NET, net);
     }
@@ -246,7 +374,7 @@ function Scene({
     const day = Math.min(1, irradiance / 300);
     if (hemi.current) {
       const hemiBase = 0.45 + day * 0.6;
-      const hemiTarget = THREE.MathUtils.lerp(THREE.MathUtils.lerp(hemiBase, hemiBase * 0.76, lab), 0.44, net);
+      const hemiTarget = THREE.MathUtils.lerp(THREE.MathUtils.lerp(hemiBase, hemiBase * 0.76, lab), 0.54, net);
       hemi.current.intensity = THREE.MathUtils.lerp(hemi.current.intensity, hemiTarget, tk);
       hemi.current.color.copy(HEMI_SKY_HOME).lerp(HEMI_SKY_NET, net);
       hemi.current.groundColor.copy(HEMI_GND_HOME).lerp(HEMI_GND_NET, net);
@@ -261,8 +389,12 @@ function Scene({
         sun.current.position.set(9 + Math.cos(a) * 25, 4 + up * 26, 5 + 18);
         sun.current.target.updateMatrixWorld();
       }
+      if (sun.current.position.distanceToSquared(lastShadowSunPos.current) > 0.09) {
+        lastShadowSunPos.current.copy(sun.current.position);
+        shadowDirtyRef.current = true;
+      }
       const sunBase = ts != null ? 0.35 + day * 2.4 : 1.5;
-      const sunIntTarget = THREE.MathUtils.lerp(THREE.MathUtils.lerp(sunBase, sunBase * 0.72, lab), 0.55, net);
+      const sunIntTarget = THREE.MathUtils.lerp(THREE.MathUtils.lerp(sunBase, sunBase * 0.72, lab), 0.68, net);
       sun.current.intensity = THREE.MathUtils.lerp(sun.current.intensity, sunIntTarget, tk);
       sunTarget.copy(day > 0.1 || ts == null ? SUN_DAY : SUN_NIGHT).lerp(SUN_NET, net);
       sun.current.color.lerp(sunTarget, tk);
@@ -278,6 +410,15 @@ function Scene({
       applyToneToGroup(plinthRef.current, net, lab);
       applyToneToGroup(archRefs[0].current, net, lab);
       applyToneToGroup(archRefs[1].current, net, lab);
+      shadowDirtyRef.current = true;
+    }
+
+    // Demand-driven shadow map update + 1 s safety refresh.
+    const now = clock.elapsedTime;
+    if (shadowDirtyRef.current || now - lastShadowRefresh.current >= 1.0) {
+      gl.shadowMap.needsUpdate = true;
+      shadowDirtyRef.current = false;
+      lastShadowRefresh.current = now;
     }
   });
 
@@ -330,6 +471,28 @@ function Scene({
   const showFloor = (f: number) => (f === 0 ? view !== "upper" : upperVisible);
   const blink = Math.floor((ts ?? 0) / 60) % 2 === 0;
   const effectiveZoneFilter: ZoneFilter = mode === "network" ? zoneFilter : "all";
+
+  // Precompute non-light devices & fixed positions per floor so pins keep stable mounts/keys.
+  const pinDevicesByFloor = useMemo(() => {
+    const byFloor: [{ spec: DeviceSpec; position: V3 }[], { spec: DeviceSpec; position: V3 }[]] = [[], []];
+    for (const d of house.devices) {
+      if (d.kind === "light") continue;
+      const f = deviceFloor(d, house);
+      if (f === 0 || f === 1) {
+        byFloor[f].push({ spec: d, position: devicePosition(d, house) });
+      }
+    }
+    return byFloor;
+  }, [house]);
+
+  // Devices with active security threats (reused by DevicePin and Flows).
+  const threatDevices = useMemo(() => {
+    const set = new Set<string>();
+    for (const t of snapshot?.security?.active ?? []) {
+      if (t.device) set.add(t.device);
+    }
+    return set;
+  }, [snapshot?.security?.active]);
 
   // Devices with active alerts or security threats.
   const alertDevices = useMemo(() => {
@@ -393,7 +556,6 @@ function Scene({
   }, [house, effectiveZoneFilter]);
 
   const shouldShowPin = (d: DeviceSpec) => {
-    if (d.kind === "light") return false;
     if (d.kind === "phone" && devicesOn[d.id]?.home === false) return false;
     if (mode === "network" || allPins) return true;
     const isSel = selected?.type === "device" && selected.id === d.id;
@@ -411,38 +573,42 @@ function Scene({
       <ambientLight ref={ambientRef} intensity={0.35} />
       <hemisphereLight ref={hemi} args={["#dbeafe", "#3f3a33", 0.6]} />
       <directionalLight ref={sun} position={[0, 30, 20]} intensity={1.5} castShadow
-        shadow-mapSize={[2048, 2048]} shadow-bias={-0.0004}
+        shadow-mapSize={[1024, 1024]} shadow-bias={-0.0004}
         shadow-camera-left={-18} shadow-camera-right={18} shadow-camera-top={18} shadow-camera-bottom={-18}
         shadow-camera-near={1} shadow-camera-far={90} target-position={[9, 0, 5]} />
       <CameraControls ref={controls} makeDefault minDistance={5} maxDistance={70} maxPolarAngle={Math.PI * 0.46}
         smoothTime={0.6} />
 
       <group ref={plinthRef}>
-        <Plinth />
+        <Plinth onMerged={handleStaticMerged} />
       </group>
 
-      {[0, 1].map((floor) => (
-        <group key={floor} ref={groups[floor]} visible={floor === 0 || upperVisible}>
-          <group ref={archRefs[floor]}>
-            <FloorModel
-              floor={floor}
-              house={house}
-              snapshot={snapshot}
-              overlay={overlay}
-              selected={selected}
-              onSelect={onSelect}
-              blink={blink}
-              labels={layers.labels && showFloor(floor)}
-              dimmed={floor === 0 && view === "upper"}
-              mode={mode}
-              toneRef={toneRef}
-              roomZones={roomZones}
-              zoneFilter={effectiveZoneFilter}
-            />
-          </group>
-          {layers.devices && showFloor(floor) && house.devices
-            .filter((d) => deviceFloor(d, house) === floor && shouldShowPin(d))
-            .map((d) => {
+      {[0, 1].map((floor) => {
+        const floorShown = showFloor(floor);
+        return (
+          <group key={floor} ref={groups[floor]} visible={floor === 0 || upperVisible}>
+            <group ref={archRefs[floor]}>
+              <FloorModel
+                floor={floor}
+                house={house}
+                snapshot={snapshot}
+                overlay={overlay}
+                selected={selected}
+                onSelect={stableOnSelect}
+                blink={blink}
+                labels={layers.labels && floorShown}
+                dimmed={floor === 0 && view === "upper"}
+                mode={mode}
+                toneRef={toneRef}
+                roomZones={roomZones}
+                zoneFilter={effectiveZoneFilter}
+                shadowDirtyRef={shadowDirtyRef}
+                onStaticMerged={handleStaticMerged}
+              />
+            </group>
+            {pinDevicesByFloor[floor].map(({ spec: d, position }) => {
+              const visible = layers.devices && floorShown && shouldShowPin(d);
+              const st = devicesOn[d.id];
               const isSel = selected?.type === "device" && selected.id === d.id;
               const blockedHit = mode === "network" && effectiveZoneFilter === "blocked" && deniedDevices.has(d.id);
               const pinDimmed = mode === "network" && !isSel && (
@@ -454,17 +620,22 @@ function Scene({
                 <DevicePin
                   key={d.id}
                   spec={d}
-                  house={house}
-                  snapshot={snapshot}
+                  position={position}
+                  active={isActive(d, st)}
+                  online={st?.online !== false}
+                  threat={threatDevices.has(d.id)}
                   selected={isSel}
                   dimmed={pinDimmed}
                   blockedHighlight={blockedHit}
-                  onSelect={onSelect}
+                  visible={visible}
+                  summaryText={visible ? summary(d, st) : ""}
+                  onSelect={stableOnSelect}
                 />
               );
             })}
-        </group>
-      ))}
+          </group>
+        );
+      })}
 
       {layers.flows && snapshot && (
         <Flows
@@ -472,7 +643,7 @@ function Scene({
           flows={snapshot.network.flows}
           offsets={offsets}
           upperVisible={upperVisible}
-          threats={new Set((snapshot.security?.active ?? []).map((a) => a.device ?? ""))}
+          threats={threatDevices}
           zoneFilter={effectiveZoneFilter}
           selected={selected}
         />
@@ -481,9 +652,11 @@ function Scene({
   );
 }
 
-function Plinth() {
+function Plinth({ onMerged }: { onMerged: () => void }) {
+  const ref = useRef<THREE.Group>(null);
+  useMergedStatic(ref, [], onMerged);
   return (
-    <>
+    <group ref={ref}>
       <mesh position={[9, -0.27, 6.5]} receiveShadow>
         <boxGeometry args={[25, 0.3, 26]} />
         <meshStandardMaterial color="#cfcac0" roughness={0.9} />
@@ -492,9 +665,31 @@ function Plinth() {
         <boxGeometry args={[25.6, 0.3, 26.6]} />
         <meshStandardMaterial color="#6b4a2f" roughness={0.8} />
       </mesh>
-    </>
+    </group>
   );
 }
+
+const StaticFloorArchitecture = memo(function StaticFloorArchitecture({
+  floor,
+  walls,
+  house,
+  onMerged,
+}: {
+  floor: number;
+  walls: WallSeg[];
+  house: House;
+  onMerged: () => void;
+}) {
+  const ref = useRef<THREE.Group>(null);
+  useMergedStatic(ref, [house, floor], onMerged);
+  return (
+    <group ref={ref}>
+      {walls.map((w, i) => <Wall key={i} w={w} />)}
+      {floor === 1 && <Railings />}
+      <FurnitureFloor floor={floor} />
+    </group>
+  );
+});
 
 function FloorModel({
   floor,
@@ -510,6 +705,8 @@ function FloorModel({
   toneRef,
   roomZones,
   zoneFilter,
+  shadowDirtyRef,
+  onStaticMerged,
 }: {
   floor: number;
   house: House;
@@ -524,10 +721,14 @@ function FloorModel({
   toneRef: { current: { net: number; lab: number } };
   roomZones: Record<string, ZoneId>;
   zoneFilter: ZoneFilter;
+  shadowDirtyRef: { current: boolean };
+  onStaticMerged: () => void;
 }) {
-  const rooms = house.rooms.filter((r) => r.floor === floor);
-  const extras = house.extras.filter((e) => e.floor === floor);
-  const walls = useMemo(() => wallsForFloor(rooms, extras), [house]); // eslint-disable-line react-hooks/exhaustive-deps
+  const rooms = useMemo(() => house.rooms.filter((r) => r.floor === floor), [house, floor]);
+  const walls = useMemo(() => {
+    const extras = house.extras.filter((e) => e.floor === floor);
+    return wallsForFloor(rooms, extras);
+  }, [house, floor, rooms]);
   const devices = snapshot?.devices ?? {};
   const doorOpen = Boolean(devices.garage_door?.open);
   const carHome = devices.ev_charger ? Boolean(devices.ev_charger.car_home) : true;
@@ -550,9 +751,14 @@ function FloorModel({
           zoneMatch={zoneFilter !== "all" && zoneFilter !== "blocked" && roomZones[r.id] === zoneFilter}
         />
       ))}
-      {walls.map((w, i) => <Wall key={i} w={w} />)}
-      {floor === 1 && <Railings />}
-      <FurnitureFloor floor={floor} blink={blink} />
+      <StaticFloorArchitecture
+        key={houseKey(house)}
+        floor={floor}
+        walls={walls}
+        house={house}
+        onMerged={onStaticMerged}
+      />
+      {floor === 0 && <RackLeds blink={blink} />}
       {rooms.map((r) => (
         <RoomLife
           key={r.id}
@@ -565,15 +771,27 @@ function FloorModel({
       ))}
       {floor === 0 && (
         <>
-          <GarageDoor open={doorOpen} />
+          <GarageDoor open={doorOpen} shadowDirtyRef={shadowDirtyRef} />
           <FrontDoor locked={locked} />
-          <MovingCar home={carHome} />
+          <MovingCar home={carHome} shadowDirtyRef={shadowDirtyRef} />
         </>
       )}
-      {labels && rooms.map((r) => (
-        <RoomTag key={r.id} room={r} live={snapshot?.rooms[r.id]} onSelect={onSelect}
-          selected={selected?.type === "room" && selected.id === r.id} />
-      ))}
+      {rooms.map((r) => {
+        const live = snapshot?.rooms[r.id];
+        return (
+          <RoomTag
+            key={r.id}
+            room={r}
+            tempText={live ? `${live.temperature.toFixed(1)}°` : ""}
+            status={live?.status ?? "ok"}
+            heating={Boolean(live?.heating)}
+            people={Math.min(live?.people ?? 0, 4)}
+            selected={selected?.type === "room" && selected.id === r.id}
+            visible={labels}
+            onSelect={onSelect}
+          />
+        );
+      })}
     </group>
   );
 }
@@ -604,16 +822,24 @@ function RoomFloor({
   const mat = useRef<THREE.MeshStandardMaterial>(null);
   const [hover, setHover] = useState(false);
 
+  const liveScalar =
+    overlay === "temperature" ? live?.temperature
+      : overlay === "humidity" ? live?.humidity
+        : overlay === "power" ? live?.power_w
+          : overlay === "residual" ? live?.q_dist_w
+            : undefined;
+
   const targetColor = useMemo(() => {
     if (mode === "network") {
       const c = BP_FLOOR_BASE.clone();
       if (zone) c.lerp(new THREE.Color(ZONE_COLOR[zone]), zoneMatch ? 0.28 : 0.13);
       return c;
     }
-    const base = overlayColor(overlay, room.id, live);
+    const base = overlayColor(overlay, room.id, liveScalar === undefined ? undefined : live);
     if (mode === "lab") base.multiplyScalar(0.84);
     return base;
-  }, [mode, overlay, room.id, live, zone, zoneMatch]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, overlay, room.id, liveScalar, zone, zoneMatch]);
 
   const status = live?.status ?? "ok";
   const thick = floor === 0 ? 0.1 : 0.22;
@@ -622,7 +848,12 @@ function RoomFloor({
     const k = 1 - Math.exp(-dt * 5.5);
     mat.current.color.lerp(targetColor, k);
     const pulse = status === "ok" ? 0 : 0.35 + 0.35 * Math.sin(clock.elapsedTime * 4);
-    mat.current.emissive.set(status === "alert" ? "#ef4444" : status === "warning" ? "#f59e0b" : selected ? "#38bdf8" : "#ffffff");
+    mat.current.emissive.copy(
+      status === "alert" ? EMISSIVE_ALERT
+        : status === "warning" ? EMISSIVE_WARN
+          : selected ? EMISSIVE_SEL
+            : EMISSIVE_HOVER,
+    );
     mat.current.emissiveIntensity = status !== "ok" ? pulse : selected ? 0.35 : hover ? 0.12 : dimmed ? 0 : 0;
   });
   const click = (e: ThreeEvent<MouseEvent>) => {
@@ -631,7 +862,7 @@ function RoomFloor({
   };
   return (
     <mesh position={[room.x + room.w / 2, -thick / 2, room.y + room.h / 2]} receiveShadow onClick={click}
-      userData={{ toneSkip: true }}
+      userData={{ dynamic: true, toneSkip: true }}
       onPointerOver={(e) => { e.stopPropagation(); setHover(true); document.body.style.cursor = "pointer"; }}
       onPointerOut={() => { setHover(false); document.body.style.cursor = ""; }}>
       <boxGeometry args={[room.w, thick, room.h]} />
@@ -732,18 +963,23 @@ function RoomLife({
   toneRef: { current: { net: number; lab: number } };
 }) {
   const rad = useRef<THREE.MeshStandardMaterial>(null);
-  const light = useRef<THREE.PointLight>(null);
+  const poolMesh = useRef<THREE.Mesh>(null);
+  const poolMat = useRef<THREE.MeshBasicMaterial>(null);
+  const lightInt = useRef(0);
+  const lightPoolTex = useMemo(() => getLightPoolTexture(), []);
   const valve = live?.valve ?? 0;
-  const win = walls.find((w) => w.kind === "window" && w.rooms[0] === room.id);
+  const win = useMemo(() => walls.find((w) => w.kind === "window" && w.rooms[0] === room.id), [walls, room.id]);
   const cx = room.x + room.w / 2, cz = room.y + room.h / 2;
   useFrame((_, dt) => {
     const k = 1 - Math.exp(-dt * 3);
     if (rad.current) rad.current.emissiveIntensity += ((valve / 100) * 1.8 - rad.current.emissiveIntensity) * k;
-    if (light.current) {
-      const dimMul = 1 - toneRef.current.net * 0.75 - toneRef.current.lab * 0.25;
-      const targetInt = lightOn ? 6 * dimMul : 0;
-      light.current.intensity += (targetInt - light.current.intensity) * k;
-    }
+    const dimMul = 1 - toneRef.current.net * 0.75 - toneRef.current.lab * 0.25;
+    const targetInt = lightOn ? 6 * dimMul : 0;
+    lightInt.current += (targetInt - lightInt.current) * k;
+    if (!lightOn && lightInt.current < 0.005) lightInt.current = 0;
+    const opacity = (lightInt.current / 6) * LIGHT_POOL_MAX_OPACITY;
+    if (poolMat.current) poolMat.current.opacity = opacity;
+    if (poolMesh.current) poolMesh.current.visible = opacity > 0.002;
   });
   let radiator = null;
   if (win && room.radiator_w > 0) {
@@ -754,7 +990,7 @@ function RoomLife({
     const px = horizontal ? wx : wx + Math.sign(cx - wx) * inset;
     const pz = horizontal ? wz + Math.sign(cz - wz) * inset : wz;
     radiator = (
-      <mesh position={[px, 0.45, pz]} castShadow userData={{ toneSkip: true }}>
+      <mesh position={[px, 0.45, pz]} userData={{ dynamic: true, toneSkip: true }}>
         <boxGeometry args={horizontal ? [len, 0.55, 0.08] : [0.08, 0.55, len]} />
         <meshStandardMaterial ref={rad} color="#f1f5f9" emissive="#ff7a1a" emissiveIntensity={0} />
       </mesh>
@@ -763,12 +999,32 @@ function RoomLife({
   const people = Math.min(live?.people ?? 0, 4);
   const spots = [[-0.6, 0.4], [0.5, -0.5], [0.6, 0.6], [-0.5, -0.6]];
   return (
-    <>
+    <group userData={{ dynamic: true }}>
       {radiator}
-      <pointLight ref={light} position={[cx, 2.35, cz]} color="#ffd08a" intensity={0} distance={Math.max(room.w, room.h) * 1.4} decay={1.6} />
+      <mesh
+        ref={poolMesh}
+        position={[cx, 0.022, cz]}
+        rotation={[-Math.PI / 2, 0, 0]}
+        scale={[room.w, room.h, 1]}
+        geometry={LIGHT_POOL_GEO}
+        visible={false}
+        renderOrder={-1}
+        raycast={NOOP_RAYCAST}
+        userData={{ dynamic: true, toneSkip: true }}
+      >
+        <meshBasicMaterial
+          ref={poolMat}
+          map={lightPoolTex}
+          transparent
+          opacity={0}
+          blending={THREE.AdditiveBlending}
+          depthWrite={false}
+          depthTest
+          toneMapped={false}
+        />
+      </mesh>
       {lightOn && (
-        <mesh position={[cx, 2.45, cz]} userData={{ toneSkip: true }}>
-          <sphereGeometry args={[0.12, 12, 8]} />
+        <mesh position={[cx, 2.45, cz]} geometry={LIGHT_BULB_GEO} userData={{ dynamic: true, toneSkip: true }}>
           <meshStandardMaterial color="#fff3c4" emissive="#ffd08a" emissiveIntensity={2} />
         </mesh>
       )}
@@ -776,22 +1032,30 @@ function RoomLife({
         <Person key={i} x={cx + spots[i][0] * Math.min(1, room.w / 3)} z={cz + spots[i][1] * Math.min(1, room.h / 3)}
           color={PEOPLE_COLORS[i]} />
       ))}
-    </>
+    </group>
   );
 }
 
-function GarageDoor({ open }: { open: boolean }) {
+function GarageDoor({ open, shadowDirtyRef }: { open: boolean; shadowDirtyRef: { current: boolean } }) {
   const ref = useRef<THREE.Mesh>(null);
   useFrame((_, dt) => {
     const m = ref.current;
     if (!m) return;
-    const k = 1 - Math.exp(-dt * 2.5);
     const target = open ? 0.12 : 1;
-    m.scale.y += (target - m.scale.y) * k;
-    m.position.y = 2.4 - (2.4 * m.scale.y) / 2;
+    const diff = target - m.scale.y;
+    if (Math.abs(diff) > 0.001) {
+      const k = 1 - Math.exp(-dt * 2.5);
+      m.scale.y += diff * k;
+      m.position.y = 2.4 - (2.4 * m.scale.y) / 2;
+      shadowDirtyRef.current = true;
+    } else if (m.scale.y !== target) {
+      m.scale.y = target;
+      m.position.y = 2.4 - (2.4 * target) / 2;
+      shadowDirtyRef.current = true;
+    }
   });
   return (
-    <mesh ref={ref} position={[3, 1.2, 0]} castShadow>
+    <mesh ref={ref} position={[3, 1.2, 0]} castShadow userData={{ dynamic: true }}>
       <boxGeometry args={[4, 2.4, 0.08]} />
       <meshStandardMaterial color="#d6d3d1" roughness={0.6} />
     </mesh>
@@ -800,47 +1064,97 @@ function GarageDoor({ open }: { open: boolean }) {
 
 function FrontDoor({ locked }: { locked: boolean }) {
   return (
-    <>
-      <mesh position={[11.7, 1.05, 0]} castShadow>
+    <group userData={{ dynamic: true }}>
+      <mesh position={[11.7, 1.05, 0]} castShadow userData={{ dynamic: true }}>
         <boxGeometry args={[1.3, 2.1, 0.08]} />
         <meshStandardMaterial color="#5b3a24" roughness={0.6} />
       </mesh>
-      <mesh position={[12.2, 1.05, -0.06]} userData={{ toneSkip: true }}>
+      <mesh position={[12.2, 1.05, -0.06]} userData={{ dynamic: true, toneSkip: true }}>
         <boxGeometry args={[0.08, 0.14, 0.04]} />
         <meshStandardMaterial color={locked ? "#22c55e" : "#f59e0b"} emissive={locked ? "#22c55e" : "#f59e0b"} emissiveIntensity={1.5} />
       </mesh>
-    </>
+    </group>
   );
 }
 
-function MovingCar({ home }: { home: boolean }) {
+function MovingCar({ home, shadowDirtyRef }: { home: boolean; shadowDirtyRef: { current: boolean } }) {
   const ref = useRef<THREE.Group>(null);
   useFrame((_, dt) => {
     const g = ref.current;
     if (!g) return;
     const target = home ? 3.6 : -9;
-    g.position.z += Math.sign(target - g.position.z) * Math.min(Math.abs(target - g.position.z), dt * 3);
-    g.visible = g.position.z > -6;
+    const diff = target - g.position.z;
+    if (Math.abs(diff) > 1e-4) {
+      g.position.z += Math.sign(diff) * Math.min(Math.abs(diff), dt * 3);
+      shadowDirtyRef.current = true;
+    }
+    g.visible = g.position.z > -6; // away: off the plot, hidden (also when the page loads with the car away)
   });
-  return <group ref={ref} position={[0, 0, home ? 3.6 : -9]}><Car x={3} z={0} /></group>;
+  return <group ref={ref} position={[0, 0, home ? 3.6 : -9]} visible={home} userData={{ dynamic: true }}><Car x={3} z={0} /></group>;
 }
 
-function RoomTag({ room, live, onSelect, selected }: { room: RoomSpec; live?: RoomLive; onSelect: (s: Selection) => void; selected: boolean }) {
-  return (
-    <Html position={[room.x + room.w / 2, WALL_HEIGHT + 0.45, room.y + room.h / 2]} center distanceFactor={16} zIndexRange={[10, 0]}>
-      <button className={`room-tag ${live?.status ?? "ok"} ${selected ? "selected" : ""}`} onClick={(e) => { e.stopPropagation(); onSelect({ type: "room", id: room.id }); }}>
-        <span className="name">{room.name}</span>
-        {live && (
-          <span className="vals">
-            <b>{live.temperature.toFixed(1)}°</b>
-            {live.heating && <span title="radiator on">♨</span>}
-            {live.people > 0 && <span title="people">{"👤".repeat(Math.min(live.people, 4))}</span>}
-          </span>
-        )}
-      </button>
-    </Html>
-  );
+interface RoomTagProps {
+  room: RoomSpec;
+  tempText: string;
+  status: "ok" | "warning" | "alert";
+  heating: boolean;
+  people: number;
+  selected: boolean;
+  visible: boolean;
+  onSelect: (s: Selection) => void;
 }
+
+const RoomTag = memo(function RoomTag({
+  room,
+  tempText,
+  status,
+  heating,
+  people,
+  selected,
+  visible,
+  onSelect,
+}: RoomTagProps) {
+  return (
+    <group visible={visible}>
+      <Html
+        position={[room.x + room.w / 2, WALL_HEIGHT + 0.45, room.y + room.h / 2]}
+        center
+        distanceFactor={16}
+        zIndexRange={[10, 0]}
+        style={visible ? undefined : HIDDEN_HTML_STYLE}
+      >
+        {visible ? (
+          <button
+            className={`room-tag ${status} ${selected ? "selected" : ""}`}
+            onClick={(e) => { e.stopPropagation(); onSelect({ type: "room", id: room.id }); }}
+          >
+            <span className="name">{room.name}</span>
+            {tempText && (
+              <span className="vals">
+                <b>{tempText}</b>
+                {heating && <span title="radiator on">♨</span>}
+                {people > 0 && <span title="people">{"👤".repeat(people)}</span>}
+              </span>
+            )}
+          </button>
+        ) : null}
+      </Html>
+    </group>
+  );
+}, (prev, next) =>
+  prev.room.id === next.room.id &&
+  prev.room.name === next.room.name &&
+  prev.room.x === next.room.x &&
+  prev.room.y === next.room.y &&
+  prev.room.w === next.room.w &&
+  prev.room.h === next.room.h &&
+  prev.tempText === next.tempText &&
+  prev.status === next.status &&
+  prev.heating === next.heating &&
+  prev.people === next.people &&
+  prev.selected === next.selected &&
+  prev.visible === next.visible
+);
 
 /** An expanding red ring under a device the intrusion detector has flagged. */
 function ThreatRing() {
@@ -852,61 +1166,92 @@ function ThreatRing() {
     if (mat.current) mat.current.opacity = 0.75 * (1 - u);
   });
   return (
-    <mesh ref={ref} rotation={[-Math.PI / 2, 0, 0]}>
+    <mesh ref={ref} rotation={[-Math.PI / 2, 0, 0]} userData={{ dynamic: true }}>
       <ringGeometry args={[0.32, 0.4, 40]} />
       <meshBasicMaterial ref={mat} color="#ef4444" transparent side={THREE.DoubleSide} depthWrite={false} toneMapped={false} />
     </mesh>
   );
 }
 
-function DevicePin({
-  spec,
-  house,
-  snapshot,
-  selected,
-  dimmed = false,
-  blockedHighlight = false,
-  onSelect,
-}: {
+interface DevicePinProps {
   spec: DeviceSpec;
-  house: House;
-  snapshot: Snapshot | null;
+  position: V3;
+  active: boolean;
+  online: boolean;
+  threat: boolean;
   selected: boolean;
-  dimmed?: boolean;
-  blockedHighlight?: boolean;
+  dimmed: boolean;
+  blockedHighlight: boolean;
+  visible: boolean;
+  summaryText: string;
   onSelect: (s: Selection) => void;
-}) {
-  const st = snapshot?.devices[spec.id];
-  const p = devicePosition(spec, house);
-  const active = isActive(spec, st);
-  const threat = snapshot?.security?.active.some((a) => a.device === spec.id) ?? false;
+}
+
+const DevicePin = memo(function DevicePin({
+  spec,
+  position,
+  active,
+  online,
+  threat,
+  selected,
+  dimmed,
+  blockedHighlight,
+  visible,
+  summaryText,
+  onSelect,
+}: DevicePinProps) {
+  const isDim = visible && dimmed;
   const alertColor = threat || blockedHighlight ? "#ef4444" : ZONE_COLOR[spec.zone];
-  const emissiveIntensity = dimmed ? 0.2 : threat ? 3 : blockedHighlight ? 2.6 : active ? 2.2 : 0.6;
+  const emissiveIntensity = isDim ? 0.2 : threat ? 3 : blockedHighlight ? 2.6 : active ? 2.2 : 0.6;
+  const radius = selected ? 0.13 : blockedHighlight ? 0.115 : 0.09;
 
   return (
-    <group position={p}>
-      <mesh>
-        <sphereGeometry args={[selected ? 0.13 : blockedHighlight ? 0.115 : 0.09, 14, 10]} />
+    <group position={position} visible={visible} userData={{ dynamic: true }}>
+      <mesh geometry={PIN_SPHERE_GEO} scale={radius} userData={{ dynamic: true }}>
         <meshStandardMaterial
-          key={dimmed ? "dim" : "lit"}
+          key={isDim ? "dim" : "lit"}
           color={alertColor}
           emissive={alertColor}
           emissiveIntensity={emissiveIntensity}
-          transparent={dimmed}
-          opacity={dimmed ? 0.3 : 1}
+          transparent={isDim}
+          opacity={isDim ? 0.3 : 1}
         />
       </mesh>
-      {threat && <ThreatRing />}
-      <Html position={[0, 0.42, 0]} center distanceFactor={13} zIndexRange={[20, 11]}>
-        <button
-          className={`pin ${active ? "active" : ""} ${selected ? "selected" : ""} ${st?.online === false ? "offline" : ""} ${threat ? "threat" : ""} ${dimmed ? "dimmed" : ""} ${blockedHighlight ? "blocked-hit" : ""}`}
-          style={{ borderColor: blockedHighlight ? "#ef4444" : ZONE_COLOR[spec.zone] }}
-          title={`${spec.name}: ${summary(spec, st)}`}
-          onClick={(e) => { e.stopPropagation(); onSelect({ type: "device", id: spec.id }); }}
-        >
-          {ICONS[spec.kind] ?? "•"}
-        </button>
+      {visible && threat && <ThreatRing />}
+      <Html
+        position={[0, 0.42, 0]}
+        center
+        distanceFactor={13}
+        zIndexRange={[20, 11]}
+        style={visible ? undefined : HIDDEN_HTML_STYLE}
+      >
+        {visible ? (
+          <button
+            className={`pin ${active ? "active" : ""} ${selected ? "selected" : ""} ${!online ? "offline" : ""} ${threat ? "threat" : ""} ${dimmed ? "dimmed" : ""} ${blockedHighlight ? "blocked-hit" : ""}`}
+            style={{ borderColor: blockedHighlight ? "#ef4444" : ZONE_COLOR[spec.zone] }}
+            title={`${spec.name}: ${summaryText}`}
+            onClick={(e) => { e.stopPropagation(); onSelect({ type: "device", id: spec.id }); }}
+          >
+            {ICONS[spec.kind] ?? "•"}
+          </button>
+        ) : null}
       </Html>
     </group>
   );
-}
+}, (prev, next) =>
+  prev.spec.id === next.spec.id &&
+  prev.spec.name === next.spec.name &&
+  prev.spec.kind === next.spec.kind &&
+  prev.spec.zone === next.spec.zone &&
+  prev.position[0] === next.position[0] &&
+  prev.position[1] === next.position[1] &&
+  prev.position[2] === next.position[2] &&
+  prev.active === next.active &&
+  prev.online === next.online &&
+  prev.threat === next.threat &&
+  prev.selected === next.selected &&
+  prev.dimmed === next.dimmed &&
+  prev.blockedHighlight === next.blockedHighlight &&
+  prev.visible === next.visible &&
+  prev.summaryText === next.summaryText
+);
