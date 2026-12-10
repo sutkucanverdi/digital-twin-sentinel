@@ -17,6 +17,9 @@ export const setSpeed = (speed: number) => post("/api/sim/speed", { speed });
 
 export const injectFault = (room: string, kind: FaultKind) => post("/api/scenario", { action: "inject", room, kind });
 
+export const setAttack = (kind: string, on: boolean) =>
+  post("/api/scenario", { action: on ? "inject" : "stop", kind });
+
 export const clearFaults = (room?: string) => post("/api/scenario", { action: "clear", room: room ?? null });
 
 export async function getForecast(room: string, whatIf?: { hvac_mode: HvacMode; setpoint: number }): Promise<ForecastResponse> {

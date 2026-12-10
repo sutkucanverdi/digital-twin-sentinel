@@ -165,7 +165,8 @@ function Scene({ house, snapshot, selected, onSelect, view, overlay, layers, foc
       ))}
 
       {layers.flows && snapshot && (
-        <Flows house={house} flows={snapshot.network.flows} offsets={offsets} upperVisible={upperVisible} />
+        <Flows house={house} flows={snapshot.network.flows} offsets={offsets} upperVisible={upperVisible}
+          threats={new Set((snapshot.security?.active ?? []).map((a) => a.device ?? ""))} />
       )}
     </>
   );
@@ -439,20 +440,40 @@ function RoomTag({ room, live, onSelect, selected }: { room: RoomSpec; live?: Ro
   );
 }
 
+/** An expanding red ring under a device the intrusion detector has flagged. */
+function ThreatRing() {
+  const ref = useRef<THREE.Mesh>(null);
+  const mat = useRef<THREE.MeshBasicMaterial>(null);
+  useFrame(({ clock }) => {
+    const u = (clock.elapsedTime * 0.8) % 1;
+    ref.current?.scale.setScalar(0.4 + u * 2.2);
+    if (mat.current) mat.current.opacity = 0.75 * (1 - u);
+  });
+  return (
+    <mesh ref={ref} rotation={[-Math.PI / 2, 0, 0]}>
+      <ringGeometry args={[0.32, 0.4, 40]} />
+      <meshBasicMaterial ref={mat} color="#ef4444" transparent side={THREE.DoubleSide} depthWrite={false} toneMapped={false} />
+    </mesh>
+  );
+}
+
 function DevicePin({ spec, house, snapshot, selected, onSelect }: {
   spec: DeviceSpec; house: House; snapshot: Snapshot | null; selected: boolean; onSelect: (s: Selection) => void;
 }) {
   const st = snapshot?.devices[spec.id];
   const p = devicePosition(spec, house);
   const active = isActive(spec, st);
+  const threat = snapshot?.security?.active.some((a) => a.device === spec.id) ?? false;
   return (
     <group position={p}>
       <mesh>
         <sphereGeometry args={[selected ? 0.13 : 0.09, 14, 10]} />
-        <meshStandardMaterial color={ZONE_COLOR[spec.zone]} emissive={ZONE_COLOR[spec.zone]} emissiveIntensity={active ? 2.2 : 0.6} />
+        <meshStandardMaterial color={threat ? "#ef4444" : ZONE_COLOR[spec.zone]} emissive={threat ? "#ef4444" : ZONE_COLOR[spec.zone]}
+          emissiveIntensity={threat ? 3 : active ? 2.2 : 0.6} />
       </mesh>
+      {threat && <ThreatRing />}
       <Html position={[0, 0.42, 0]} center distanceFactor={13} zIndexRange={[20, 11]}>
-        <button className={`pin ${active ? "active" : ""} ${selected ? "selected" : ""} ${st?.online === false ? "offline" : ""}`}
+        <button className={`pin ${active ? "active" : ""} ${selected ? "selected" : ""} ${st?.online === false ? "offline" : ""} ${threat ? "threat" : ""}`}
           style={{ borderColor: ZONE_COLOR[spec.zone] }} title={`${spec.name}: ${summary(spec, st)}`}
           onClick={(e) => { e.stopPropagation(); onSelect({ type: "device", id: spec.id }); }}>
           {ICONS[spec.kind] ?? "•"}

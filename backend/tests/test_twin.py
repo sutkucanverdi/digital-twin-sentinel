@@ -42,6 +42,7 @@ def test_no_false_alarms_over_two_days(seed):
     _, twin, house = make_world(seed)
     house.advance(48 * HOUR)
     assert heat_alerts(twin) == []
+    assert twin.security["findings"] == 0  # the intrusion detector stays quiet too
 
 
 def test_garage_door_left_open_is_noticed():

@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { ICONS, ZONE_COLOR } from "../devices";
 import { fmtTime } from "../format";
 import type { House, Snapshot, ZoneId } from "../types";
@@ -17,6 +18,7 @@ export function NetworkView({ house, snapshot, onSelectDevice }: {
 
   return (
     <div className="network">
+      <IntrusionDetection house={house} snapshot={snapshot} onSelectDevice={onSelectDevice} />
       <section className="card">
         <div className="card-head">
           <div>
@@ -123,7 +125,7 @@ export function NetworkView({ house, snapshot, onSelectDevice }: {
       </div>
 
       <section className="card">
-        <div className="card-head"><h2>Security controls</h2><span className="muted small">what this twin models today, and what phase 2 adds</span></div>
+        <div className="card-head"><h2>Security controls</h2><span className="muted small">what is in place, and what is still planned</span></div>
         <ul className="controls-list">
           {net.controls.map((c) => (
             <li key={c.id}>
@@ -132,7 +134,89 @@ export function NetworkView({ house, snapshot, onSelectDevice }: {
             </li>
           ))}
         </ul>
+        <AclExplorer house={house} />
       </section>
+    </div>
+  );
+}
+
+const RULE_LABEL: Record<string, string> = {
+  scan: "port scan", blocked: "blocked attempts", camera_wan: "camera → internet", new_dest: "unexpected destination",
+  volume: "upload volume", unknown: "unknown device", forged_command: "forged command",
+};
+
+function IntrusionDetection({ house, snapshot, onSelectDevice }: {
+  house: House; snapshot: Snapshot | null; onSelectDevice: (id: string) => void;
+}) {
+  const sec = snapshot?.security;
+  const byId = Object.fromEntries(house.devices.map((d) => [d.id, d]));
+  const active = sec?.active ?? [];
+  const link = snapshot?.link;
+  return (
+    <section className="card">
+      <div className="card-head">
+        <div>
+          <h2>Intrusion detection</h2>
+          <p className="muted small">Every connection is checked against what the device is for (a MUD-style profile per device kind): scans, blocked attempts, unknown devices, unexpected destinations and upload volume. The lock and garage door report commands they refuse.</p>
+        </div>
+        <div className="ids-head">
+          <span className={`pill ${active.length ? "alert" : "ok"}`}>{active.length ? `${active.length} active threat(s)` : "no threats"}</span>
+          <span className="pill">{sec?.findings ?? 0} findings</span>
+          <span className={`pill ${sec?.rejected_commands ? "alert" : "ok"}`}>{sec?.rejected_commands ?? 0} commands refused</span>
+          <span className={`pill ${link?.secure ? "ok" : "warning"}`} title="Transport between the house and the twin">
+            {link?.secure ? "🔒 TLS 1.3 + per-device logins" : link?.transport === "mqtt" ? "plain MQTT (dev broker)" : "in-process bus, ACL enforced"}
+          </span>
+        </div>
+      </div>
+      {active.length === 0
+        ? <p className="muted small">All devices behave as their profiles say. Start an attack in the Scenario lab to see the twin react.</p>
+        : (
+          <ul className="threats">
+            {active.map((a) => (
+              <li key={a.id} className={a.severity} onClick={() => a.device && onSelectDevice(a.device)}>
+                <b>{ICONS[byId[a.device ?? ""]?.kind] ?? "⚠"} {a.title}</b>{" "}
+                <span className="muted small">· {byId[a.device ?? ""]?.name} · since {fmtTime(a.started_at)}</span>
+                <p>{a.detail}</p>
+              </li>
+            ))}
+          </ul>
+        )}
+      {(sec?.log.length ?? 0) > 0 && (
+        <>
+          <h3>Security log</h3>
+          <ul className="events">
+            {sec!.log.slice(0, 12).map((e, i) => (
+              <li key={i}><span className="muted">{fmtTime(e.ts)}</span> <span className="pill small">{RULE_LABEL[e.rule] ?? e.rule}</span> {e.text}</li>
+            ))}
+          </ul>
+        </>
+      )}
+    </section>
+  );
+}
+
+function AclExplorer({ house }: { house: House }) {
+  const accounts = Object.keys(house.security.acl);
+  const [acc, setAcc] = useState("vacuum");
+  const rules = house.security.acl[acc] ?? [];
+  const byId = Object.fromEntries(house.devices.map((d) => [d.id, d]));
+  return (
+    <div>
+      <h3>MQTT accounts and topic ACL <span className="muted small">· {house.security.accounts} accounts, one per Wi-Fi device plus gateways</span></h3>
+      <div className="acl">
+        <div>
+          <select value={acc} onChange={(e) => setAcc(e.target.value)} size={8}>
+            {accounts.map((a) => <option key={a} value={a}>{byId[a] ? `${ICONS[byId[a].kind] ?? ""} ${byId[a].name}` : a}</option>)}
+          </select>
+          <p className="muted small">Signed commands: {house.security.signed_devices.map((d) => byId[d]?.name ?? d).join(", ")}.</p>
+        </div>
+        <ul>
+          {rules.map((r, i) => (
+            <li key={i}><span className={r.access === "write" ? "w" : "r"}>{r.access === "write" ? "publish  " : "subscribe"}</span> {r.topic}</li>
+          ))}
+          <li className="muted">everything else: denied</li>
+        </ul>
+      </div>
     </div>
   );
 }

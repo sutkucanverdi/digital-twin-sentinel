@@ -16,9 +16,10 @@ import random
 from dataclasses import dataclass, field
 
 from .bus import Bus
-from .devices import Context, DeviceSim, make_devices
+from .devices import DEVICES, Context, DeviceSim, make_devices
 from .house import ROOMS, RoomSpec, scheduled_occupancy
 from .network import decide
+from .security import SIGNED_KINDS, CommandVerifier
 from .thermal import (
     BOILER_ELECTRIC_W,
     BOILER_EFFICIENCY,
@@ -41,8 +42,28 @@ from .weather import WeatherProcess, hour_of_day
 STEP_S = 10.0
 TELEMETRY_PERIOD_S = 60.0
 FAULT_KINDS = ("window_open", "radiator_air")
-# Phase 2 attack scenarios (the traffic they generate is still to be written)
-ATTACK_KINDS = ("port_scan", "camera_phone_home", "exfiltration", "rogue_device", "lateral_movement", "command_replay")
+
+# Attack scenarios for the Scenario Lab. Like faults they are hidden: the house only
+# produces the traffic and the commands an attacker would; the twin has to notice.
+ATTACKS = {
+    "port_scan": {"name": "Compromised TV scans the network", "device": "tv",
+                  "detail": "malware on the TV probes every host for SSH, SMB, RTSP, MQTT and web ports"},
+    "camera_phone_home": {"name": "Camera phones home", "device": "cam_door",
+                          "detail": "doorbell camera firmware tries to upload to an unknown server"},
+    "exfiltration": {"name": "Vacuum uploads data", "device": "vacuum",
+                     "detail": "the robot vacuum sends ~2 Mbps over HTTPS to a server that is not its vendor's"},
+    "rogue_device": {"name": "Unknown device joins the IoT Wi-Fi", "device": "router",
+                     "detail": "someone with the IoT Wi-Fi password guesses MQTT logins on the hub"},
+    "lateral_movement": {"name": "Vacuum attacks the lock", "device": "vacuum",
+                         "detail": "the compromised vacuum tries the lock and the laptop directly, and publishes "
+                                   "'unlock' on the lock's MQTT topic with its own account"},
+    "command_replay": {"name": "Replayed unlock command", "device": "lock",
+                       "detail": "an attacker with broker access replays a captured signed 'unlock' "
+                                 "(or forges one without the key)"},
+}
+ATTACK_KINDS = tuple(ATTACKS)
+ROGUE_MAC = "unknown:3c:71:bf:9a:10:22"
+SCAN_PORTS = (22, 23, 80, 443, 445, 554, 1883, 8883, 8000)
 AIR_LOCKED_FACTOR = 0.3  # an air-locked radiator only gets warm at the bottom
 SETPOINTS = {"bathroom": 22.0, "ensuite": 22.0, "hall": 19.0, "landing": 19.0, "wc": 19.0, "gym": 18.0,
              "master": 20.0, "bedroom2": 20.5, "bedroom3": 20.5}
@@ -86,6 +107,9 @@ class PhysicalHouse:
                                             hvac_mode="heat" if heated else "off",
                                             setpoint=SETPOINTS.get(spec.id, 21.0))
         self.attacks: set[str] = set()
+        self._attack_timer = 0.0
+        self._captured: dict | None = None  # last signed lock command, for the replay scenario
+        self.verifiers = {d.id: CommandVerifier(d.id) for d in DEVICES if d.kind in SIGNED_KINDS}
         self.devices = make_devices(self.rng)
         for d in self.devices.values():
             if d.spec.room:
@@ -167,6 +191,8 @@ class PhysicalHouse:
                 key = (src, dst, port)
                 self._flows[key] = self._flows.get(key, 0) + nbytes
             self._flush_events(d)
+        if self.attacks:
+            self._attack_step(dt)
 
         new_temps: dict[str, float] = {}
         for rid, s in self.rooms.items():
@@ -208,6 +234,40 @@ class PhysicalHouse:
         self._acc_firing_s += dt if demand > 0 else 0.0
         self._acc_s += dt
         self.gas_m3_total += demand * dt / BOILER_EFFICIENCY / 3.6e6 / GAS_KWH_PER_M3
+
+    # --- attacks ----------------------------------------------------------------------
+
+    def _flow(self, src: str, dst: str, port: int, nbytes: int) -> None:
+        key = (src, dst, port)
+        self._flows[key] = self._flows.get(key, 0) + nbytes
+
+    def _attack_step(self, dt: float) -> None:
+        a, rng = self.attacks, self.rng
+        if "port_scan" in a:
+            for target in rng.sample([d.id for d in DEVICES if d.id != "tv"], 6):
+                self._flow("tv", target, rng.choice(SCAN_PORTS), 60)
+        if "camera_phone_home" in a:
+            self._flow("cam_door", "wan:203.0.113.77", 443, int(dt * 2_000))
+        if "exfiltration" in a:
+            self._flow("vacuum", "wan:198.51.100.23", 443, int(dt * 250_000))
+        if "rogue_device" in a:
+            self._flow(ROGUE_MAC, "home_hub", 8883, int(dt * 400))  # login attempts
+            self._flow(ROGUE_MAC, "home_hub", 22, 120)
+        if "lateral_movement" in a:
+            self._flow("vacuum", "lock", 443, 300)
+            self._flow("vacuum", "laptop", 445, 300)
+
+        # MQTT-level attacks, once a simulated minute
+        self._attack_timer += dt
+        if self._attack_timer < TELEMETRY_PERIOD_S:
+            return
+        self._attack_timer = 0.0
+        if "lateral_movement" in a:
+            # the vacuum's own (valid) account: the broker's ACL drops it
+            self.bus.publish_as("vacuum", "devices/lock/set", {"action": "unlock"})
+        if "command_replay" in a:
+            forged = {"action": "unlock", "ctr": 1, "sig": "0" * 64}
+            self.bus.publish_as("twin", "devices/lock/set", self._captured or forged)
 
     def _update_occupancy(self, s: RoomState, hour: float, dt: float) -> None:
         target = scheduled_occupancy(s.spec.profile, hour)
@@ -284,6 +344,15 @@ class PhysicalHouse:
         d = self.devices.get(topic.split("/")[1])
         if d is None or not isinstance(msg, dict):
             return
+        if d.spec.id in self.verifiers:
+            refused = self.verifiers[d.spec.id].check(msg)
+            if refused:
+                d.events.append(("event", {"event": "command_rejected", "reason": refused,
+                                           "action": msg.get("action")}))
+                self._flush_events(d)
+                return
+            if d.spec.kind == "lock":
+                self._captured = dict(msg)
         ctx = Context(self.t, hour_of_day(self.t), {rid: s.people for rid, s in self.rooms.items()},
                       self.outdoor.temperature)
         d.command(msg, ctx)

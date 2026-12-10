@@ -30,7 +30,9 @@ from dataclasses import asdict, dataclass, field
 from .bus import Bus
 from .devices import DEVICE_BY_ID, DEVICES
 from .house import ROOMS, RoomSpec
+from .ids import inspect as ids_inspect
 from .network import ZONE_IDS, decide, zone_of
+from .security import SIGNED_KINDS, sign_command
 from .thermal import (
     BOILER_EFFICIENCY,
     BOILER_ELECTRIC_W,
@@ -80,6 +82,8 @@ DEVICE_OFFLINE_S = 5 * 60.0
 GARAGE_DOOR_ALERT_S = 10 * 60.0
 COFFEE_WATER_LOW_PCT = 50
 BLOCKED_LOG = 40
+IDS_QUIET_S = 5 * 60.0  # an intrusion alert clears after this long without new evidence
+FORGED_QUIET_S = 10 * 60.0
 
 
 @dataclass
@@ -137,6 +141,8 @@ class DigitalTwin:
         self.devices: dict[str, dict] = {}
         self.device_events: deque[dict] = deque(maxlen=60)
         self._device_alerts: dict[tuple[str, str], Alert] = {}
+        self._ids_seen: dict[tuple[str, str], float] = {}  # (device, alert kind) -> last evidence
+        self.security = self._empty_security()
         self.net = self._empty_net()
         self._gas_start: float | None = None
         self._boiler_ts: float | None = None
@@ -162,6 +168,9 @@ class DigitalTwin:
         self.bus.publish(f"house/{room_id}/cmd", payload)
 
     def command_device(self, device_id: str, payload: dict) -> None:
+        spec = DEVICE_BY_ID.get(device_id)
+        if spec is not None and spec.kind in SIGNED_KINDS:
+            payload = sign_command(device_id, payload)  # the lock and garage door check this
         self.bus.publish(f"devices/{device_id}/set", payload)
 
     # --- ingestion ----------------------------------------------------------------
@@ -200,6 +209,47 @@ class DigitalTwin:
         if spec is None:
             return
         self.device_events.append({"device": did, "name": spec.name, **msg})
+        if msg.get("event") == "command_rejected":
+            self.security["rejected_commands"] += 1
+            self._ids_seen[(did, "forged_command")] = msg["ts"]
+            self._log_security(msg["ts"], did, "forged_command", f"{spec.name} refused '{msg.get('action')}': "
+                               f"{msg.get('reason')}")
+            detail = (f"{spec.name} refused a '{msg.get('action')}' command ({msg.get('reason')}). "
+                      "Someone is publishing on its topic without the signing key.")
+            self._device_alert(did, "forged_command", True, msg["ts"], "Forged or replayed command refused",
+                               detail, "critical")
+            self._device_alerts[(did, "forged_command")].detail = detail
+
+    @staticmethod
+    def _empty_security() -> dict:
+        return {"findings": 0, "rejected_commands": 0, "log": deque(maxlen=40)}
+
+    def _log_security(self, ts: float, did: str, rule: str, text: str) -> None:
+        self.security["log"].append({"ts": ts, "device": did, "rule": rule, "text": text})
+
+    def _run_ids(self, flows: list[dict], ts: float) -> None:
+        for f in ids_inspect(flows):
+            key = (f.device, f"ids_{f.rule}")
+            self.security["findings"] += 1
+            if key not in self._device_alerts:
+                self._log_security(ts, f.device, f.rule, f"{f.title}: {f.detail}")
+            self._ids_seen[key] = ts
+            self._device_alert(f.device, key[1], True, ts, f.title, f.detail, f.severity)
+            alert = self._device_alerts.get(key)
+            if alert is not None:
+                alert.detail = f.detail  # keep the latest evidence
+        for key, seen in list(self._ids_seen.items()):
+            quiet = FORGED_QUIET_S if key[1] == "forged_command" else IDS_QUIET_S
+            if ts - seen > quiet:
+                self._ids_seen.pop(key)
+                self._device_alert(key[0], key[1], False, ts)
+
+    def security_view(self) -> dict:
+        active = [asdict(a) for a in self._device_alerts.values()
+                  if a.kind.startswith("ids_") or a.kind == "forged_command"]
+        return {"active": active, "findings": self.security["findings"],
+                "rejected_commands": self.security["rejected_commands"],
+                "log": list(reversed(self.security["log"]))}
 
     def _device_alert(self, did: str, kind: str, active: bool, ts: float, title: str = "", detail: str = "",
                       severity: str = "warning") -> None:
@@ -278,6 +328,7 @@ class DigitalTwin:
         for k, v in dev_last.items():
             net["device_bytes"][k] = net["device_bytes"].get(k, 0) + v
         self._check_offline(ts)
+        self._run_ids(msg["flows"], ts)
 
     def network_view(self) -> dict:
         net = self.net
@@ -359,6 +410,8 @@ class DigitalTwin:
         self.devices.clear()
         self.device_events.clear()
         self.net = self._empty_net()
+        self.security = self._empty_security()
+        self._ids_seen.clear()
         for rt in self.rooms.values():
             rt.t_hat, rt.last_ts, rt.last_occupied_ts = None, None, None
             rt.q_dist = rt.q_dist_smooth = rt.q_dist_slow = 0.0
@@ -659,6 +712,7 @@ class DigitalTwin:
             "devices": self.devices,
             "device_events": list(reversed(self.device_events))[:30],
             "network": self.network_view(),
+            "security": self.security_view(),
         }
 
     def history_since(self, seq: int) -> list[dict]:

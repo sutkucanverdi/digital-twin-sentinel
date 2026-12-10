@@ -90,7 +90,8 @@ def test_round_trip_through_real_broker():
 
         # command: twin -> broker -> house -> ack -> twin
         twin.command_hvac("bedroom2", "heat", 23.5)
-        pump(5, until=lambda: twin.rooms["bedroom2"].telemetry.get("setpoint") == 23.5)
+        pump(5, until=lambda: node.house.rooms["bedroom2"].setpoint == 23.5
+             and twin.rooms["bedroom2"].telemetry.get("setpoint") == 23.5)
         assert node.house.rooms["bedroom2"].setpoint == 23.5
         assert twin.rooms["bedroom2"].telemetry["setpoint"] == 23.5
     finally:

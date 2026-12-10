@@ -27,8 +27,8 @@ from .bus import InMemoryBus, MqttBus, RateMeter, _BaseBus
 from .devices import DEVICE_BY_ID, DEVICES
 from .house import EXTRAS, HOUSE, ROOM_BY_ID, ROOMS
 from .network import describe as describe_network
-from .physical import ATTACK_KINDS
-from .security import allowed, load_secrets
+from .physical import ATTACK_KINDS, ATTACKS
+from .security import ACCOUNTS, ACL, SIGNED_KINDS, allowed, load_secrets
 from .house_node import SIM_START, SPEEDS, HouseNode
 from .twin import DigitalTwin
 
@@ -158,7 +158,19 @@ def _require_link() -> None:
 def get_house() -> dict:
     return {**HOUSE, "rooms": [r.to_dict() for r in ROOMS], "extras": EXTRAS,
             "devices": [d.to_dict() for d in DEVICES], "device_actions": {k: sorted(v) for k, v in DEVICE_ACTIONS.items()},
-            "network": describe_network()}
+            "network": describe_network(), "attacks": ATTACKS, "security": SECURITY_INFO}
+
+
+SECURITY_INFO = {
+    "accounts": len(ACCOUNTS),
+    "acl": {a: [{"access": acc, "topic": t} for acc, t in rules] for a, rules in ACL.items()},
+    "signed_devices": [d.id for d in DEVICES if d.kind in SIGNED_KINDS],
+}
+
+
+@app.get("/api/security")
+def get_security() -> dict:
+    return {**SECURITY_INFO, "secure_transport": svc.bus.secure, "live": svc.twin.security_view()}
 
 
 @app.get("/api/devices")

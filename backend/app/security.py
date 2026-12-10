@@ -158,9 +158,14 @@ def _canonical(device_id: str, msg: dict) -> bytes:
     return json.dumps({"device": device_id, **body}, sort_keys=True, separators=(",", ":")).encode()
 
 
+_last_ctr = 0
+
+
 def sign_command(device_id: str, msg: dict, key_hex: str | None = None) -> dict:
+    global _last_ctr
     key = bytes.fromhex(key_hex or load_secrets()["command_keys"][device_id])
-    signed = {**msg, "ctr": time.time_ns() // 1_000_000}
+    _last_ctr = max(time.time_ns() // 1_000_000, _last_ctr + 1)  # strictly increasing
+    signed = {**msg, "ctr": _last_ctr}
     signed["sig"] = hmac.new(key, _canonical(device_id, signed), hashlib.sha256).hexdigest()
     return signed
 

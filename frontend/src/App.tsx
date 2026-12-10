@@ -102,9 +102,11 @@ export default function App() {
         <button className={lab ? "active" : ""} onClick={() => setLab(!lab)}>🧪 Scenario lab</button>
       </div>
 
-      <div className="hud hud-alerts">
-        <AlertsPanel alerts={snapshot?.alerts ?? []} house={house} now={snapshot?.ts ?? null} onSelect={select} compact />
-      </div>
+      {!sheet && (
+        <div className="hud hud-alerts">
+          <AlertsPanel alerts={snapshot?.alerts ?? []} house={house} now={snapshot?.ts ?? null} onSelect={select} compact />
+        </div>
+      )}
 
       {lab && (
         <div className="hud hud-lab">

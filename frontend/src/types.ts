@@ -35,6 +35,27 @@ export interface House {
   devices: DeviceSpec[];
   device_actions: Record<string, string[]>;
   network: NetworkInfo;
+  attacks: Record<string, AttackInfo>;
+  security: SecurityInfo;
+}
+
+export interface AttackInfo {
+  name: string;
+  device: string;
+  detail: string;
+}
+
+export interface SecurityInfo {
+  accounts: number;
+  acl: Record<string, { access: "read" | "write"; topic: string }[]>;
+  signed_devices: string[];
+}
+
+export interface SecurityLive {
+  active: Alert[];
+  findings: number;
+  rejected_commands: number;
+  log: { ts: number; device: string; rule: string; text: string }[];
 }
 
 export type ZoneId = "main" | "iot" | "cameras" | "servers" | "infra" | "guest";
@@ -157,6 +178,7 @@ export interface Boiler {
 export interface Link {
   transport: "memory" | "mqtt";
   broker_connected: boolean;
+  secure?: boolean; // TLS + per-account login
   house_online: boolean;
   msg_rate: number;
 }
@@ -169,11 +191,12 @@ export interface Snapshot {
   rooms: Record<string, RoomLive>;
   totals: { power_w: number; electricity_kwh: number };
   alerts: Alert[];
-  faults: Record<string, FaultKind[]>;
+  faults: Record<string, string[]>; // room -> faults; "network" -> active attacks
   link: Link;
   devices: Record<string, DeviceState>;
   device_events: DeviceEvent[];
   network: NetworkLive;
+  security?: SecurityLive;
 }
 
 export interface HistoryPoint {

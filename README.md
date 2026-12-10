@@ -16,16 +16,23 @@ router data alone. It detects and **diagnoses** hidden faults, checks every conn
 policy, forecasts temperatures and gas use, and sends commands back (thermostats, coffee maker, lock, garage
 door…), so it works in both directions.
 
+**The interface is the house itself:** a 3D cutaway scale model in the browser. Rooms glow with their
+state, radiators warm up, lights switch on, people move between rooms, and every network connection flows
+through the firewall as a stream of light. The house is also **secured like a real one should be**: TLS-only
+MQTT, one broker account per device with least-privilege topic ACLs, signed commands for the lock and
+garage door, and an intrusion detector in the twin. A Scenario Lab lets you attack it.
+
 No hardware needed: everything runs on a laptop.
 
 ```
- ┌──────────────────┐          ┌────────────────┐          ┌──────────────────────┐  WebSocket  ┌──────────────┐
- │  House node      │ ───────▶ │  MQTT broker   │ ───────▶ │  Twin service        │ ──────────▶ │  Dashboard   │
- │  physics sim,    │ telemetry│  (Mosquitto)   │          │  RC model + observer │             │  plan, devs, │
- │  49 devices,     │          │                │          │  device registry,    │             │  network,    │
- │  router log      │ ◀─────── │                │ ◀─────── │  network policy      │ ◀────────── │  what-if     │
+ ┌──────────────────┐ TLS 1.3  ┌────────────────┐ TLS 1.3  ┌──────────────────────┐  WebSocket  ┌──────────────┐
+ │  House node      │ ───────▶ │  MQTT broker   │ ───────▶ │  Twin service        │ ──────────▶ │  3D house    │
+ │  physics sim,    │ one login│  (Mosquitto)   │          │  RC model + observer │             │  (Three.js)  │
+ │  49 devices,     │ per      │  29 accounts,  │          │  device registry,    │             │  live flows, │
+ │  router log,     │ device   │  topic ACL     │          │  firewall check, IDS │             │  panels,     │
+ │  attacker        │ ◀─────── │                │ ◀─────── │  signs commands      │ ◀────────── │  attack lab  │
  └──────────────────┘ commands └────────────────┘          └──────────────────────┘    REST     └──────────────┘
-       process 1                   container                     process 2
+       container                   container                     container
 ```
 
 ```
@@ -40,6 +47,22 @@ No hardware needed: everything runs on a laptop.
              └────────┴────────────────┘                       └────────┴──────────┴─────┘
                         Garden
 ```
+
+## The interface
+
+The whole UI is the house: a React Three Fiber model of the duplex with glass exterior walls, furniture,
+garden and roof terrace, and floating glass panels around it.
+
+- **Ground floor, upper floor, or both** (exploded view). Click a room or a device: the camera flies to it
+  and a panel opens with its live data, charts, forecast and controls.
+- **Live state in the model:** overlays for temperature, humidity, power and the twin's model residual;
+  rooms with an alert pulse; radiators glow with their valve; lights, people, the car and the garage door
+  follow the simulation; the sun moves with the simulated clock.
+- **Data flows:** the router's connection log is animated as particles: device → firewall → destination
+  or the internet. Blocked connections stop at the firewall in red; traffic from a device under attack
+  turns red; an unknown device appears at the front door.
+- **Scenario Lab:** break the house (open a window, air-lock a radiator) or attack it (six scenarios),
+  then watch the twin work it out.
 
 ## What it does
 
@@ -102,9 +125,39 @@ device offline.
 - **The router logs every connection** (`house/network/flows`). The twin aggregates traffic per zone pair
   and per device, lists blocked connections, and re-checks each of the router's decisions against the
   intended policy (*policy mismatches*).
-- **Phase 2 (planned, shown as such in the dashboard):** MQTT over TLS, per-device broker accounts with
-  topic ACLs, signed commands for the lock and garage door, encrypted recordings at rest, and an intrusion
-  detector that learns each device's normal traffic, tested against simulated attacks.
+
+### Security
+
+- **TLS 1.3 only.** `app.security_setup` creates a private CA and the broker's certificate (EC P-256). The
+  broker listens on 8883 only and refuses anonymous clients; clients verify the broker's name.
+- **One broker account per device.** Every Wi-Fi device logs in with its own password; non-IP devices go
+  through their gateway's account (Zigbee coordinator, router, boiler gateway, weather station). 29
+  accounts. The house node really opens one TLS connection per account.
+- **Least-privilege topic ACL.** A device may publish only its own `state`/`event` topics and read only its
+  own `set` topic; only the twin may send commands and only the house may publish readings. The same ACL
+  is rendered for Mosquitto and enforced by the in-memory bus, and tests prove e.g. that the robot vacuum
+  can neither command nor even see the lock's commands, against the real broker as well.
+- **Signed commands.** The lock and the garage door accept only commands with an HMAC-SHA256 signature
+  (per-device key) and an increasing counter, so a captured command cannot be replayed and a forged one
+  is refused. Refusals are reported to the twin.
+- **Intrusion detection** (`app.ids`). Each device kind has a behaviour profile in the spirit of MUD
+  (RFC 8520): which destinations and ports it needs and how much it may upload. Every connection the router
+  logs is checked against it. Findings become alerts that clear once the device is quiet again.
+- **Secrets stay local.** Everything is generated into `./secrets` (git-ignored) and kept across restarts.
+
+### Attack scenarios
+
+| Scenario | What the attacker does | What stops / catches it | Detected |
+|---|---|---|---|
+| Compromised TV scans the network | probes every host for SSH, SMB, RTSP, MQTT, web | firewall blocks; IDS: *port scan* | 1st minute |
+| Camera phones home | doorbell camera tries an unknown server | firewall (cameras have no internet); IDS: *camera → internet* | 1st minute |
+| Vacuum uploads data | ~2 Mbps over HTTPS to a non-vendor server | **firewall allows it** (HTTPS to the internet); IDS: *unexpected destination* + *exfiltration* | 1st minute |
+| Unknown device joins the IoT Wi-Fi | guesses MQTT logins on the hub | broker auth; IDS: *unknown device* | 1st minute |
+| Vacuum attacks the lock | connects to the lock and the laptop, publishes `unlock` on the lock's topic with its own account | client isolation, broker ACL; IDS: *blocked attempts* | 1st minute |
+| Replayed unlock | replays a captured signed `unlock` (or forges one) | lock refuses (counter / signature); twin: *forged command* | 1st minute |
+
+In every scenario the door stays locked. Over 48 simulated hours × 3 seeds of normal life the detector
+raises nothing.
 
 ### Detection results
 
@@ -117,20 +170,26 @@ From the test suite and a sweep at different times of day:
 | Air in radiator | all 12 heated rooms | 14–30 min at night | correct in every room |
 | False alarms | 48 h × 3 random seeds (EV charging, cooking, showers, 4 people) | none | – |
 | Network policy violations on a normal day | 24 h, ~80 000 connections | none | – |
+| Intrusion-detector false alarms | 48 h × 3 seeds | none | – |
 
 ## Run it
 
-### Option A: everything in Docker (broker + house + twin)
+### Option A: everything in Docker (secrets + secured broker + house + twin)
 
 ```powershell
 docker compose up --build
 ```
 
-Open http://localhost:8000. Watch the raw traffic with:
+The first run creates `./secrets` (CA, broker certificate, account passwords, signing keys, ACL). Open
+http://localhost:8000. Watch the traffic as the twin sees it, over TLS with the twin's account:
 
 ```powershell
-docker compose exec broker mosquitto_sub -t "#" -v
+$pw = (Get-Content secrets\mqtt_accounts.json | ConvertFrom-Json).mqtt.twin
+docker compose exec broker mosquitto_sub -h localhost -p 8883 --cafile /tmp/mosq/ca.crt -u twin -P $pw -t "house/#" -v
 ```
+
+Rotate every secret with `docker compose run --rm secrets python -m app.security_setup --out /secrets --force`,
+then `docker compose up -d --force-recreate`.
 
 ### Option B: local processes against a broker
 
@@ -146,15 +205,17 @@ npm install
 npm run build
 cd ..
 
-# 1) broker
+# 1) secrets + the secured broker
 docker compose up -d broker
 
 # 2) the house (terminal 1)
 cd backend
+$env:MQTT_PORT = "8883"; $env:MQTT_CA = "..\secrets\certs\ca.crt"; $env:MQTT_SECRETS = "..\secrets\mqtt_accounts.json"
 .\.venv\Scripts\python -m app.house_node --host localhost
 
-# 3) the twin service (terminal 2)
+# 3) the twin service (terminal 2), same three variables
 cd backend
+$env:MQTT_PORT = "8883"; $env:MQTT_CA = "..\secrets\certs\ca.crt"; $env:MQTT_SECRETS = "..\secrets\mqtt_accounts.json"
 $env:TWIN_TRANSPORT = "mqtt"
 .\.venv\Scripts\python -m uvicorn app.main:app --port 8000
 ```
@@ -168,7 +229,9 @@ cd backend
 .\.venv\Scripts\python -m uvicorn app.main:app --port 8000
 ```
 
-Here the house runs inside the twin service on an in-memory bus, using the same topics and code paths.
+Here the house runs inside the twin service on an in-memory bus, using the same topics, the same ACL and
+the same signed commands. (`mosquitto/mosquitto.dev.conf` is a plain, anonymous broker for quick
+experiments; never expose it.)
 
 For frontend development with hot reload, keep a backend running and use `npm run dev` in `frontend/`
 (http://localhost:5173, which proxies `/api` and `/ws` to the backend).
@@ -184,8 +247,12 @@ The tests run the house headless for days of simulated time. They check that the
 that the twin tracks the true temperatures, and that it detects and correctly diagnoses open windows and
 air-locked radiators in every room. They also cover the coffee maker (schedule and remote brew), the lock's
 auto-lock, the EV charger staying out of the heat balance, the firewall decisions, a normal day staying
-inside the network policy, and control over the bus. With a broker on `localhost:1883` they also do a full
-round trip through it.
+inside the network policy, and control over the bus. The security tests check the ACL (least privilege,
+and that the house and twin need nothing outside it), signatures (tampering, replay, wrong key, wrong
+device), the secrets generator (the certificate chains to the CA and names the broker), and that each of the
+six attacks is detected, keeps the door locked and clears afterwards. With the Docker stack running they
+also test the real broker: plain MQTT, wrong passwords and anonymous logins are refused, and the vacuum's
+account can neither publish nor read the lock's commands.
 
 ## MQTT topics
 
@@ -203,7 +270,10 @@ round trip through it.
 | `house/status` | house → all | `{online}`, retained, with a last will |
 | `sim/status` | house → all | simulation speed + injected faults (ground truth), retained |
 | `sim/control/speed` | dashboard → house | `{speed}` |
-| `sim/control/scenario` | dashboard → house | inject or clear hidden faults (`window_open`, `radiator_air`) |
+| `sim/control/scenario` | dashboard → house | inject or clear hidden faults (`window_open`, `radiator_air`) and start/stop attacks |
+
+Each topic can be written only by its owner's account (see `ACL` in `backend/app/security.py`). Commands to
+the lock and garage door carry `ctr` and `sig` fields.
 
 ## Project layout
 
@@ -212,16 +282,21 @@ backend/app/
   house.py     the duplex: rooms on two floors, radiators, outdoor spaces, routines
   devices.py   the device catalogue and how each device behaves (power, state, traffic)
   network.py   zones, firewall policy, security controls
+  security.py  MQTT accounts, topic ACL, signed commands
+  security_setup.py  creates the CA, broker certificate, passwords, signing keys, ACL
+  ids.py       intrusion detection: per-device behaviour profiles
   thermal.py   shared physics: RC heat balance, slabs/roof/ground, radiators, TRVs, boiler
   weather.py   outdoor temperature / sun / humidity (baseline = the twin's "forecast")
-  bus.py       transport: InMemoryBus and MqttBus (paho-mqtt), same interface
-  physical.py  ground-truth house: physics, devices, router log, fault injection
+  bus.py       transport: InMemoryBus (with ACL), MqttBus (TLS + login), IdentityBus (one login per device)
+  physical.py  ground-truth house: physics, devices, router log, fault and attack injection
   house_node.py  the house as a standalone MQTT node (sim clock, control topics)
-  twin.py      the digital twin: observer, detection + diagnosis, device registry, network view, forecast
+  twin.py      the digital twin: observer, detection + diagnosis, device registry, network view, IDS, forecast
   main.py      twin service: FastAPI REST API + WebSocket stream
 frontend/src/
-  components/  FloorPlan (SVG, two floors, device icons), RoomPanel, DevicePanel, DevicesView,
-               NetworkView, Charts, AlertsPanel, ScenarioLab, Header
+  three/       House3D (scene, camera, floors, rooms, pins), Furniture, Flows (animated traffic),
+               geometry (walls, doors, windows), placement
+  components/  RoomPanel, DevicePanel, DevicesView, NetworkView (+ intrusion detection, ACL explorer),
+               Charts, AlertsPanel, ScenarioLab (faults + attacks), Header
   useTwin.ts   WebSocket state hook
 ```
 
@@ -235,18 +310,19 @@ frontend/src/
 | GET | `/api/devices` | device catalogue + latest states |
 | POST | `/api/devices/{id}` | `{action}`: command a device (only actions its kind accepts) |
 | GET | `/api/network` | zones, policy matrix, controls + live traffic |
+| GET | `/api/security` | accounts, ACL, signed devices, transport + live IDS findings |
 | POST | `/api/rooms/{id}/hvac` | `{hvac_mode, setpoint}`: command a thermostat |
 | GET | `/api/forecast?room=&hvac_mode=&setpoint=` | baseline + what-if forecast |
-| POST | `/api/scenario` | inject or clear hidden faults |
+| POST | `/api/scenario` | inject or clear hidden faults, start or stop attacks |
 | POST | `/api/sim/speed` | 0 (pause), 1, 10, 60, 300, 900 × real time |
 | WS | `/ws` | init + live updates every 0.5 s |
 
 ## Roadmap
 
-1. ~~House, devices and network zones~~ (this version)
-2. **Security:** Mosquitto with TLS, per-device accounts and ACLs, signed commands, encrypted recordings,
-   attack simulation (a compromised smart plug scanning the network, a camera trying to phone home) and an
-   intrusion detector in the twin.
-3. **3D prototype** of the duplex (Three.js) driven by the same live data.
-4. **Local AI in the garage:** an offline LLM on the AI server that answers questions about the house and
+1. ~~House, devices and network zones~~
+2. ~~The 3D house as the interface~~
+3. ~~Security: TLS, per-device accounts and ACLs, signed commands, attack simulation, intrusion detection~~
+4. **Visual polish:** real 3D furniture and textures, better lighting.
+5. **Encrypted recordings at rest** on the NAS.
+6. **Local AI in the garage:** an offline LLM on the AI server that answers questions about the house and
    proposes actions through the twin.

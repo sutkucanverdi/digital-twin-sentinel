@@ -15,6 +15,8 @@ import { deviceFloor, devicePosition } from "./placement";
 
 const MAX = 1400;
 const INTERNET = new THREE.Vector3(9, 13, -9);
+const ROGUE = new THREE.Vector3(12.5, 0.6, -3.2); // an unknown client, out by the front door
+const THREAT = new THREE.Color("#f43f5e");
 const SPEED = 0.32; // path fractions per second
 
 interface Path {
@@ -25,8 +27,9 @@ interface Path {
   phase: number;
 }
 
-export function Flows({ house, flows, offsets, upperVisible }: {
+export function Flows({ house, flows, offsets, upperVisible, threats }: {
   house: House; flows: Flow[]; offsets: { current: [number, number, number][] }; upperVisible: boolean;
+  threats: Set<string>;
 }) {
   const mesh = useRef<THREE.InstancedMesh>(null);
   const byId = useMemo(() => Object.fromEntries(house.devices.map((d) => [d.id, d])), [house]);
@@ -38,24 +41,27 @@ export function Flows({ house, flows, offsets, upperVisible }: {
       if (f.port === 554 && byId[dst]?.kind === "camera") [src, dst] = [dst, src]; // video flows camera → NAS
       const s = byId[src], d = byId[dst];
       const srcWan = src.startsWith("wan:"), dstWan = dst.startsWith("wan:");
-      if ((!s && !srcWan) || (!d && !dstWan)) return;
+      const rogue = src.startsWith("unknown:");
+      if ((!s && !srcWan && !rogue) || (!d && !dstWan)) return;
       const zone = s?.zone ?? d?.zone ?? "main";
       const sameRack = s?.zone === "servers" && d?.zone === "servers";
-      const pts: Path["points"] = [srcWan ? { fixed: INTERNET } : { device: src }];
+      const pts: Path["points"] = [srcWan ? { fixed: INTERNET } : rogue ? { fixed: ROGUE } : { device: src }];
       if (!sameRack && src !== "router" && dst !== "router") pts.push({ device: "router" });
       if (f.action === "allow") pts.push(dstWan ? { fixed: INTERNET } : { device: dst });
       if (pts.length < 2) return;
       const n = Math.max(1, Math.min(10, Math.round(1 + Math.log10(1 + f.kbps) * 2)));
       out.push({
         points: pts,
-        color: new THREE.Color(f.action === "deny" ? "#ef4444" : ZONE_COLOR[zone]),
+        color: f.action === "deny" ? new THREE.Color("#ef4444")
+          : rogue || threats.has(src) ? THREAT : new THREE.Color(ZONE_COLOR[zone]),
         n,
         denied: f.action === "deny",
         phase: (i * 0.137) % 1,
       });
     });
     return out;
-  }, [flows, byId]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [flows, byId, [...threats].sort().join()]);
 
   const tmp = useMemo(() => new THREE.Object3D(), []);
   const a = useMemo(() => new THREE.Vector3(), []);
@@ -109,6 +115,7 @@ export function Flows({ house, flows, offsets, upperVisible }: {
   });
 
   const anyWan = flows.some((f) => f.dst.startsWith("wan:") || f.src.startsWith("wan:"));
+  const rogue = flows.find((f) => f.src.startsWith("unknown:"));
   const router = byId.router ? devicePosition(byId.router, house) : null;
   return (
     <>
@@ -123,7 +130,18 @@ export function Flows({ house, flows, offsets, upperVisible }: {
             <icosahedronGeometry args={[0.7, 1]} />
             <meshStandardMaterial color="#64748b" emissive="#38bdf8" emissiveIntensity={0.4} wireframe />
           </mesh>
-          <Html center position={[0, 1.2, 0]} distanceFactor={18}><span className="net-tag">🌐 Internet</span></Html>
+          <Html center position={[0, 1.2, 0]} distanceFactor={18} zIndexRange={[25, 21]}><span className="net-tag">🌐 Internet</span></Html>
+        </group>
+      )}
+      {rogue && (
+        <group position={ROGUE}>
+          <mesh>
+            <octahedronGeometry args={[0.28]} />
+            <meshStandardMaterial color="#ef4444" emissive="#ef4444" emissiveIntensity={2} />
+          </mesh>
+          <Html center position={[0, 0.8, 0]} distanceFactor={16} zIndexRange={[25, 21]}>
+            <span className="net-tag rogue">❓ Unknown device {rogue.src.slice(8)}</span>
+          </Html>
         </group>
       )}
       {router && (

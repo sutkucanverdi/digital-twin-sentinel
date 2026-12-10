@@ -20,6 +20,10 @@ export function DevicePanel({ spec, house, snapshot }: { spec: DeviceSpec; house
   const roomName = spec.room ? house.rooms.find((r) => r.id === spec.room)?.name : "Outdoors";
   const kbps = snapshot?.network.device_kbps[spec.id];
   const events = (snapshot?.device_events ?? []).filter((e) => e.device === spec.id).slice(0, 8);
+  const threats = (snapshot?.security?.active ?? []).filter((a) => a.device === spec.id);
+  const account = house.security.acl[spec.id] ? spec.id
+    : ["light", "smoke", "leak"].includes(spec.kind) ? "zigbee" : "router";
+  const rules = house.security.acl[account] ?? [];
   const reach = Object.entries(house.network.matrix.cells[spec.zone] ?? {})
     .filter(([dst, c]) => c.allow && dst !== spec.zone && !(dst === "wan" && spec.zone === "iot" && !spec.cloud))
     .map(([dst, c]) => `${dst} (${c.services.join(", ")})`);
@@ -93,6 +97,19 @@ export function DevicePanel({ spec, house, snapshot }: { spec: DeviceSpec; house
       <p className="small muted">
         Internet: {spec.zone === "cameras" ? "blocked (local only)" : spec.zone === "iot" ? (spec.cloud ? "vendor cloud only (HTTPS)" : "blocked: needs no cloud") : spec.id === "ai_server" ? "blocked (offline AI)" : "allowed"}
         {" · "}may reach: {reach.length ? reach.join("; ") : "nothing outside its zone"}
+      </p>
+
+      <h3>Security</h3>
+      {threats.length > 0 && (
+        <ul className="threats">
+          {threats.map((a) => <li key={a.id} className={a.severity}><b>⚠ {a.title}</b><p>{a.detail}</p></li>)}
+        </ul>
+      )}
+      <p className="small muted">
+        {account === spec.id
+          ? <>Own MQTT account over TLS: may publish {rules.filter((r) => r.access === "write").length} topics of its own and read only its own commands.</>
+          : <>Reaches the broker through the <b>{account}</b> gateway account.</>}
+        {house.security.signed_devices.includes(spec.id) && " Accepts only signed commands (HMAC + counter)."}
       </p>
 
       {events.length > 0 && (

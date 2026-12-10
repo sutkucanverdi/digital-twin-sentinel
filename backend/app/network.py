@@ -16,7 +16,7 @@ internet.
 
 The router is the enforcement point. In the simulation it applies ``POLICY`` to
 every connection and logs it; the twin reads that log and checks it against the
-same policy (and, in phase 2, against what each device normally does).
+same policy and against what each device is for (see ``ids``).
 """
 from __future__ import annotations
 
@@ -97,16 +97,20 @@ SECURITY_CONTROLS = [
      "detail": "streams go to the NAS only; vendor cloud features are off."},
     {"id": "no_port_forward", "name": "No open ports; remote access over VPN", "status": "simulated",
      "detail": "nothing on the internet can open a connection into the house."},
-    {"id": "mqtt_tls", "name": "MQTT over TLS (8883)", "status": "planned",
-     "detail": "phase 2: the broker only accepts TLS; device certificates."},
-    {"id": "mqtt_acl", "name": "Per-device MQTT accounts and topic ACLs", "status": "planned",
-     "detail": "phase 2: a device can only publish its own topics and read its own commands."},
-    {"id": "payload_signing", "name": "Signed / encrypted commands", "status": "planned",
-     "detail": "phase 2: the lock and garage door accept only signed commands."},
+    {"id": "mqtt_tls", "name": "MQTT over TLS 1.3 only (8883)", "status": "active",
+     "detail": "the broker has a certificate from the house's own CA and refuses plain connections "
+               "(Docker setup; local dev runs can use the plain broker)."},
+    {"id": "mqtt_acl", "name": "Per-device MQTT accounts and topic ACLs", "status": "active",
+     "detail": "29 accounts; a device can publish only its own topics and read only its own commands. "
+               "The same ACL is enforced by the broker and by the in-memory bus."},
+    {"id": "payload_signing", "name": "Signed commands for the lock and garage door", "status": "active",
+     "detail": "HMAC-SHA256 with a per-device key and an increasing counter: forged or replayed "
+               "commands are refused and reported."},
+    {"id": "ids", "name": "Intrusion detection in the twin", "status": "active",
+     "detail": "every connection is checked against the device's behaviour profile (MUD-style): "
+               "scans, blocked attempts, unknown devices, unexpected destinations, upload volume."},
     {"id": "recording_encryption", "name": "Encrypted recordings at rest", "status": "planned",
-     "detail": "phase 2: camera clips are encrypted on the NAS."},
-    {"id": "ids", "name": "Intrusion detection in the twin", "status": "planned",
-     "detail": "phase 2: each device's traffic is compared with its normal behaviour."},
+     "detail": "camera clips encrypted on the NAS (not simulated yet)."},
 ]
 
 
@@ -116,6 +120,8 @@ def zone_of(device_id: str) -> str:
         return "wan"
     if device_id.startswith("guest:"):
         return "guest"
+    if device_id.startswith("unknown:"):
+        return "iot"  # an unknown client that got onto the IoT Wi-Fi
     return DEVICE_BY_ID[device_id].zone
 
 

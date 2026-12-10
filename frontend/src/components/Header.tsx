@@ -64,10 +64,12 @@ function LinkStatus({ snapshot, connected }: { snapshot: Snapshot | null; connec
   if (!connected) [cls, text] = ["off", "twin service offline"];
   else if (link && !link.broker_connected) [cls, text] = ["off", "broker unreachable"];
   else if (link && !link.house_online) [cls, text] = ["warn", "house offline"];
-  const detail = link?.transport === "mqtt" ? `MQTT · ${link.msg_rate.toFixed(0)} msg/s` : "in-process bus";
+  const detail = link?.transport === "mqtt"
+    ? `MQTT${link.secure ? " over TLS" : ""} · ${link.msg_rate.toFixed(0)} msg/s`
+    : "in-process bus · ACL enforced";
   return (
     <span className={`conn ${cls}`} title="Twin ⇄ house link">
-      ● {text} <span className="muted">· {detail}</span>
+      ● {text} <span className="muted">· {detail}</span>{link?.secure && <span className="tls" title="TLS 1.3, per-device accounts">🔒</span>}
     </span>
   );
 }
