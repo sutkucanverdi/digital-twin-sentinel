@@ -24,7 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .bus import InMemoryBus, MqttBus, RateMeter, _BaseBus
-from .house import ROOM_BY_ID, ROOMS
+from .house import EXTRAS, FLAT, ROOM_BY_ID, ROOMS
 from .house_node import SIM_START, SPEEDS, HouseNode
 from .twin import DigitalTwin
 
@@ -32,7 +32,7 @@ __all__ = ["app", "SIM_START"]
 
 TICK_S = 0.05
 BROADCAST_S = 0.5
-HvacMode = Literal["off", "heat", "cool", "auto"]
+HvacMode = Literal["off", "heat"]
 
 
 class TwinService:
@@ -107,13 +107,13 @@ app = FastAPI(title="Smart Home Digital Twin", lifespan=lifespan)
 
 class HvacCommand(BaseModel):
     hvac_mode: HvacMode | None = None
-    setpoint: float | None = Field(default=None, ge=10, le=30)
+    setpoint: float | None = Field(default=None, ge=10, le=28)
 
 
 class ScenarioRequest(BaseModel):
     action: Literal["inject", "clear"]
     room: str | None = None
-    kind: Literal["window_open", "hvac_degraded"] | None = None
+    kind: Literal["window_open", "radiator_air"] | None = None
 
 
 class SpeedRequest(BaseModel):
@@ -132,7 +132,7 @@ def _require_link() -> None:
 
 @app.get("/api/house")
 def get_house() -> dict:
-    return {"width_m": 12, "depth_m": 9, "rooms": [r.to_dict() for r in ROOMS]}
+    return {**FLAT, "rooms": [r.to_dict() for r in ROOMS], "extras": EXTRAS}
 
 
 @app.get("/api/state")

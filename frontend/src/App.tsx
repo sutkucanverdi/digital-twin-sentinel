@@ -18,7 +18,7 @@ export default function App() {
 
   return (
     <div className="app">
-      <Header snapshot={snapshot} connected={connected} />
+      <Header house={house} snapshot={snapshot} connected={connected} />
       <main className="grid">
         <div className="col">
           <FloorPlan house={house} snapshot={snapshot} selected={spec.id} onSelect={setSelected} mode={mode} onModeChange={setMode} />
@@ -30,7 +30,7 @@ export default function App() {
         <RoomPanel spec={spec} live={snapshot?.rooms[spec.id]} points={history[spec.id] ?? []} />
       </main>
       <footer className="muted">
-        Physical house (simulated) → MQTT-style bus → digital twin (RC thermal model + state observer) → this dashboard. Commands flow back the same way.
+        Simulated flat (sensors, TRVs, gas meter) → MQTT broker → digital twin (RC thermal model + state observer) → this dashboard. Commands flow back the same way.
       </footer>
     </div>
   );

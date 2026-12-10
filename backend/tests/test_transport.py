@@ -37,8 +37,8 @@ def test_control_topics_drive_the_house():
     bus.publish("sim/control/speed", {"speed": 7})  # invalid: ignored
     assert node.speed == 300
 
-    bus.publish("sim/control/scenario", {"action": "inject", "room": "office", "kind": "window_open"})
-    assert status[-1]["faults"] == {"office": ["window_open"]}
+    bus.publish("sim/control/scenario", {"action": "inject", "room": "bedroom", "kind": "window_open"})
+    assert status[-1]["faults"] == {"bedroom": ["window_open"]}
     bus.publish("sim/control/scenario", {"action": "inject", "room": "garage", "kind": "window_open"})
     bus.publish("sim/control/scenario", {"action": "clear", "room": None})
     assert status[-1]["faults"] == {}
@@ -89,10 +89,10 @@ def test_round_trip_through_real_broker():
         assert all(len(rt.history) >= 3 for rt in twin.rooms.values())
 
         # command: twin -> broker -> house -> ack -> twin
-        twin.command_hvac("kids", "heat", 23.5)
-        pump(5, until=lambda: twin.rooms["kids"].telemetry.get("setpoint") == 23.5)
-        assert node.house.rooms["kids"].setpoint == 23.5
-        assert twin.rooms["kids"].telemetry["setpoint"] == 23.5
+        twin.command_hvac("bedroom2", "heat", 23.5)
+        pump(5, until=lambda: twin.rooms["bedroom2"].telemetry.get("setpoint") == 23.5)
+        assert node.house.rooms["bedroom2"].setpoint == 23.5
+        assert twin.rooms["bedroom2"].telemetry["setpoint"] == 23.5
     finally:
         house_bus.close()
         twin_bus.close()

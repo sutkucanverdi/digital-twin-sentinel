@@ -82,6 +82,10 @@ button.ghost { background: transparent; }
 .room-sub { opacity: 0.85; }
 .outer-wall { fill: none; stroke: #cbd5e1; stroke-width: 0.15; pointer-events: none; }
 .window { stroke: #7dd3fc; stroke-width: 0.22; stroke-linecap: butt; }
+.balcony { fill: #0f1a2b; stroke: #475569; stroke-width: 0.06; stroke-dasharray: 0.15 0.1; }
+.extra-label { fill: var(--muted); text-anchor: middle; }
+.extra-label.start { text-anchor: start; }
+.entrance { stroke: #f59e0b; stroke-width: 0.25; }
 .compass { fill: var(--muted); text-anchor: end; }
 .badge circle { fill: var(--warn); }
 .room.alert .badge circle { fill: var(--crit); }
@@ -94,9 +98,10 @@ button.ghost { background: transparent; }
 .legend i { width: 14px; height: 10px; border-radius: 2px; display: inline-block; }
 
 /* room panel */
-.metrics { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; margin-bottom: 16px; }
+.metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 16px; }
 .metric { background: #0d1526; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
 .metric .value { font-size: 17px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.metric.warn { border-color: var(--warn); background: #1c1608; }
 .metric .hint { display: block; font-size: 11px; color: var(--muted); margin-top: 2px; }
 @media (max-width: 700px) { .metrics { grid-template-columns: repeat(2, 1fr); } }
 

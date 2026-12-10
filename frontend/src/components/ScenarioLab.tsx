@@ -4,7 +4,7 @@ import type { FaultKind, House } from "../types";
 
 const FAULT_LABEL: Record<FaultKind, string> = {
   window_open: "Window left open",
-  hvac_degraded: "Heat pump degraded (refrigerant leak)",
+  radiator_air: "Air trapped in the radiator",
 };
 
 export function ScenarioLab({ house, selected, faults }: {
@@ -24,14 +24,14 @@ export function ScenarioLab({ house, selected, faults }: {
         <h2>Scenario lab</h2>
       </div>
       <p className="muted">
-        Break something in the <b>physical</b> house. The twin isn't told: it has to notice from sensor data alone.
+        Break something in the <b>physical</b> flat. The twin isn't told: it has to notice from sensor data alone.
       </p>
       <div className="lab-row">
         <select value={room} onChange={(e) => setRoom(e.target.value)}>
           {house.rooms.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
         </select>
-        <button onClick={() => injectFault(room, "window_open")}>🪟 Open window</button>
-        <button onClick={() => injectFault(room, "hvac_degraded")}>🛠 Degrade heat pump</button>
+        <button onClick={() => injectFault(room, "window_open")}>🪟 Open window / door</button>
+        <button onClick={() => injectFault(room, "radiator_air")}>🫧 Air in radiator</button>
         <button className="ghost" onClick={() => clearFaults()}>Fix everything</button>
       </div>
       <div className="lab-truth">

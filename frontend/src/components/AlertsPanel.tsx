@@ -21,7 +21,7 @@ export function AlertsPanel({ alerts, house, now, onSelect }: {
         {[...active, ...resolved].map((a) => (
           <li key={a.id} className={`alert ${a.resolved_at != null ? "resolved" : a.severity}`} onClick={() => onSelect(a.room)}>
             <div className="alert-top">
-              <b>{a.title}</b>
+              <b>{a.diagnosis === "window" ? "🪟 " : a.diagnosis === "radiator" ? "♨ " : ""}{a.title}</b>
               <span className="muted">{names[a.room]} · {fmtTime(a.started_at)}</span>
             </div>
             <p>{a.detail}</p>

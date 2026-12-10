@@ -2,7 +2,17 @@
 
 Each room is a lumped thermal capacitance (an RC network):
 
-    C * dT/dt = UA_ext (T_out - T) + sum_j UA_ij (T_j - T) + Q_solar + Q_internal + Q_hvac
+    C dT/dt = UA_ext (T_ext - T) + UA_flats (T_flats - T) + sum_j UA_ij (T_j - T)
+              + Q_solar + Q_internal + Q_radiator
+
+T_ext is the outdoor air, or the unheated stairwell for walls that face it.
+T_flats is the neighbouring flats above and below.
+
+Heating is a gas combi boiler with one radiator per room. A smart thermostatic
+radiator valve (TRV) opens the valve in proportion to how far the room is below
+its setpoint. Radiator output follows the EN 442 characteristic:
+
+    Q = Q_nominal * valve * ((T_water_mean - T_room) / 50) ^ 1.3
 
 The physical simulation uses the "true" parameters. The twin builds the same
 structure with deliberately imperfect parameters, the way a calibrated model of a
@@ -17,25 +27,35 @@ from .house import CEILING_M, RoomSpec, exterior_wall_length, shared_wall_length
 
 AIR_RHO_CP = 1.2 * 1005.0  # J/(m3 K)
 THERMAL_MASS_FACTOR = 8.0  # furniture + inner wall layers, relative to air alone
-U_WALL = 0.45  # W/(m2 K), insulated exterior wall
-U_WINDOW = 2.6  # W/(m2 K), double glazing
+U_WALL = 0.5  # W/(m2 K), exterior wall with 5 cm EPS insulation
+U_WINDOW = 2.4  # W/(m2 K), PVC double glazing
 U_INTERNAL = 1.8  # W/(m2 K), interior partition
-SHGC = 0.5  # solar heat gain coefficient of glazing
-COP_HEAT = 3.2
-COP_COOL = 3.0
-FAN_W = 25.0
-PROP_BAND_K = 0.8  # proportional band of the room controller
-AUTO_DEADBAND_K = 0.3
+U_FLOOR_CEILING = 0.35  # W/(m2 K), slab to the flats above and below
+SHGC = 0.5
+FLATS_TEMP = 20.0  # neighbours above and below are heated too
+STAIRWELL_TEMP = 12.0
 PERSON_W = 100.0
 WINDOW_OPEN_ACH = 8.0
+
+# Heating system
+RADIATOR_EXPONENT = 1.3
+TRV_BAND_K = 1.0  # valve fully open 1 K below setpoint
+TRV_MIN_OPENING = 0.05
+FROST_SETPOINT = 7.0  # TRV "off" still protects against freezing
+BOILER_KW = 24.0
+BOILER_EFFICIENCY = 0.93  # condensing combi at low return temperatures
+BOILER_ELECTRIC_W = 85.0  # pump + fan while firing
+GAS_KWH_PER_M3 = 10.64  # natural gas, gross calorific value
 
 
 @dataclass
 class RoomThermal:
     capacity: float  # J/K
     ua_ext: float  # W/K, envelope conduction + infiltration
+    ua_flats: float  # W/K, through floor and ceiling
     ua_int: dict[str, float]  # W/K to each neighbouring room
     solar_aperture: float  # m2, window area x SHGC
+    radiator_w: float  # rating at ΔT 50 K
     volume: float
     ach: float
 
@@ -61,8 +81,10 @@ def build_thermal_model(rooms: list[RoomSpec], scale: dict[str, float] | None = 
         model[r.id] = RoomThermal(
             capacity=r.volume * AIR_RHO_CP * THERMAL_MASS_FACTOR * s("capacity"),
             ua_ext=ua_ext,
+            ua_flats=2 * U_FLOOR_CEILING * r.area * s("ua_flats"),
             ua_int=ua_int,
             solar_aperture=r.window_m2 * SHGC * s("solar"),
+            radiator_w=r.radiator_w * s("radiator"),
             volume=r.volume,
             ach=r.ach,
         )
@@ -80,7 +102,9 @@ def facing_factor(facing: str, hour: float) -> float:
         return 1.0 if hour < 12 else 0.3
     if facing == "W":
         return 0.3 if hour < 12 else 1.0
-    return 0.2  # north: diffuse light only
+    if facing == "N":
+        return 0.2  # diffuse light only
+    return 0.0
 
 
 def passive_heat_flow(
@@ -93,49 +117,44 @@ def passive_heat_flow(
     params: RoomThermal,
     extra_ua: float = 0.0,
 ) -> float:
-    """Heat flow (W) into a room from envelope, neighbours and sun."""
-    q = (params.ua_ext + extra_ua) * (t_out - temp)
+    """Heat flow (W) into a room from envelope, neighbours, other flats and sun."""
+    t_ext = STAIRWELL_TEMP if room.exterior == "stairwell" else t_out
+    q = (params.ua_ext + extra_ua) * (t_ext - temp)
+    q += params.ua_flats * (FLATS_TEMP - temp)
     for other, ua in params.ua_int.items():
         q += ua * (neighbour_temps.get(other, temp) - temp)
     q += params.solar_aperture * irradiance * facing_factor(room.window_facing, hour)
     return q
 
 
-# --- HVAC -------------------------------------------------------------------
+# --- Heating -------------------------------------------------------------------
 
-def hvac_thermal_output(mode: str, setpoint: float, temp: float, capacity_w: float) -> float:
-    """Proportional room controller. Positive = heating, negative = cooling (W)."""
-    err = setpoint - temp
-    if mode == "heat":
-        frac = max(0.0, min(1.0, err / PROP_BAND_K))
-    elif mode == "cool":
-        frac = max(-1.0, min(0.0, err / PROP_BAND_K))
-    elif mode == "auto":
-        if abs(err) <= AUTO_DEADBAND_K:
-            return 0.0
-        err = err - math.copysign(AUTO_DEADBAND_K, err)
-        frac = max(-1.0, min(1.0, err / PROP_BAND_K))
-    else:
+def flow_temperature(t_out: float) -> float:
+    """Weather-compensated boiler flow temperature (heating curve)."""
+    return max(45.0, min(70.0, 45.0 + 1.1 * (15.0 - t_out)))
+
+
+def mean_water_temperature(t_out: float) -> float:
+    return flow_temperature(t_out) - 5.0  # 10 K drop across the radiators
+
+
+def trv_valve(mode: str, setpoint: float, temp: float) -> float:
+    """Valve opening 0..1 of a proportional smart TRV."""
+    target = setpoint if mode == "heat" else FROST_SETPOINT
+    opening = max(0.0, min(1.0, (target - temp) / TRV_BAND_K))
+    return opening if opening >= TRV_MIN_OPENING else 0.0
+
+
+def radiator_output(rating_w: float, valve: float, t_water: float, t_room: float) -> float:
+    if valve <= 0:
         return 0.0
-    if abs(frac) < 0.05:
-        return 0.0
-    return frac * capacity_w
+    dt = max(0.0, t_water - t_room)
+    return rating_w * valve * (dt / 50.0) ** RADIATOR_EXPONENT
 
 
-def hvac_electric_power(q_thermal: float) -> float:
-    if q_thermal == 0:
-        return 0.0
-    cop = COP_HEAT if q_thermal > 0 else COP_COOL
-    return abs(q_thermal) / cop + FAN_W
-
-
-def hvac_thermal_from_electric(power_w: float, state: str) -> float:
-    """What the twin can infer from the unit's power meter."""
-    if power_w <= 0 or state == "idle":
-        return 0.0
-    if state == "heating":
-        return max(power_w - FAN_W, 0.0) * COP_HEAT
-    return -max(power_w - FAN_W, 0.0) * COP_COOL
+def gas_m3(heat_j: float) -> float:
+    """Gas burnt to deliver ``heat_j`` joules of heat."""
+    return heat_j / BOILER_EFFICIENCY / 3.6e6 / GAS_KWH_PER_M3
 
 
 # --- Psychrometrics -----------------------------------------------------------

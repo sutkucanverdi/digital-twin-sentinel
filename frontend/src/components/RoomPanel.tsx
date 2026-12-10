@@ -4,7 +4,7 @@ import { fmtPower } from "../format";
 import type { Forecast, HistoryPoint, HvacMode, RoomLive, RoomSpec } from "../types";
 import { ResidualChart, TemperatureChart } from "./Charts";
 
-const MODES: HvacMode[] = ["off", "heat", "cool", "auto"];
+const MODES: HvacMode[] = ["off", "heat"];
 const WINDOW_HOURS = [3, 12, 24];
 const ALERT_THRESHOLD_W = 350;
 
@@ -63,7 +63,7 @@ export function RoomPanel({ spec, live, points }: { spec: RoomSpec; live?: RoomL
 
   const shown = dirty ? whatif : forecast;
   const eta = shown?.time_to_setpoint_min[spec.id];
-  const energyDelta = whatif && forecast ? whatif.hvac_energy_kwh - forecast.hvac_energy_kwh : null;
+  const gasDelta = whatif && forecast ? whatif.gas_m3 - forecast.gas_m3 : null;
 
   return (
     <section className="card room-panel">
@@ -71,7 +71,7 @@ export function RoomPanel({ spec, live, points }: { spec: RoomSpec; live?: RoomL
         <div>
           <h2>{spec.name}</h2>
           <p className="muted">
-            {spec.area_m2} m² · {spec.window_m2} m² window ({spec.window_facing}) · heat pump {fmtPower(spec.hvac_capacity_w)}
+            {spec.area_m2} m² · {spec.window_m2 ? `${spec.window_m2} m² window (${spec.window_facing})` : "no window"} · radiator {fmtPower(spec.radiator_w)} (ΔT50)
           </p>
         </div>
         <span className={`pill ${live.status}`}>{live.status === "ok" ? "Nominal" : live.status === "alert" ? "Critical" : "Anomaly"}</span>
@@ -82,18 +82,22 @@ export function RoomPanel({ spec, live, points }: { spec: RoomSpec; live?: RoomL
         <Metric label="Twin estimate" value={`${live.twin_temperature.toFixed(2)}°C`}
           hint={live.fidelity_rmse != null ? `model error ±${live.fidelity_rmse.toFixed(2)}°` : undefined} />
         <Metric label="Humidity" value={`${live.humidity.toFixed(0)}%`} />
-        <Metric label="Power" value={fmtPower(live.power_w)} hint={`HVAC ${fmtPower(live.hvac_power_w)}`} />
-        <Metric label="Occupancy" value={live.occupancy ? "Occupied" : "Empty"} />
+        <Metric label="Radiator valve" value={`${live.valve.toFixed(0)}% open`}
+          hint={live.heating ? `should give ${fmtPower(live.radiator_expected_w)}` : "closed"} />
+        <Metric label="Heat delivered" value={live.heat_delivery_pct != null ? `${live.heat_delivery_pct}%` : "–"}
+          hint={live.heat_delivery_pct != null ? "of what the radiator should give" : "radiator barely in use"}
+          warn={live.heat_delivery_pct != null && live.heat_delivery_pct < 55} />
+        <Metric label="Occupancy" value={live.occupancy ? "Occupied" : "Empty"} hint={`plugs ${fmtPower(live.power_w)}`} />
       </div>
 
       <div className="controls">
         <div>
-          <span className="label">HVAC mode</span>
+          <span className="label">Smart TRV</span>
           <div className="segmented">
             {MODES.map((m) => (
               <button key={m} className={current.hvac_mode === m ? "active" : ""}
                 onClick={() => setDraft({ ...current, hvac_mode: m })}>
-                {m}
+                {m === "off" ? "off (frost)" : m}
               </button>
             ))}
           </div>
@@ -104,19 +108,19 @@ export function RoomPanel({ spec, live, points }: { spec: RoomSpec; live?: RoomL
             onChange={(e) => setDraft({ ...current, setpoint: Number(e.target.value) })} />
         </div>
         <div className="apply">
-          <button className="primary" disabled={!dirty || busy} onClick={apply}>Apply to house</button>
+          <button className="primary" disabled={!dirty || busy} onClick={apply}>Apply to flat</button>
           <button disabled={!dirty} onClick={() => setDraft(null)}>Reset</button>
         </div>
       </div>
 
       <div className={`whatif ${dirty ? "on" : ""}`}>
         {dirty ? <b>What-if preview · </b> : <b>Forecast · </b>}
-        {current.hvac_mode === "off" ? "HVAC off"
+        {current.hvac_mode === "off" ? "radiator off (frost protection at 7°C)"
           : eta != null ? (eta === 0 ? "at setpoint" : `reaches ${current.setpoint.toFixed(1)}°C in ~${eta} min`)
           : "won't reach the setpoint within 3 h"}
-        {dirty && energyDelta != null && (
-          <> · HVAC energy next 3 h: <b className={energyDelta > 0 ? "up" : "down"}>
-            {energyDelta > 0 ? "+" : ""}{energyDelta.toFixed(2)} kWh</b> vs current settings</>
+        {dirty && gasDelta != null && (
+          <> · gas next 3 h: <b className={gasDelta > 0 ? "up" : "down"}>
+            {gasDelta > 0 ? "+" : ""}{gasDelta.toFixed(2)} m³</b> vs current settings</>
         )}
         {dirty && <span className="muted"> (simulated by the twin, nothing sent yet)</span>}
       </div>
@@ -140,9 +144,9 @@ export function RoomPanel({ spec, live, points }: { spec: RoomSpec; live?: RoomL
   );
 }
 
-function Metric({ label, value, hint }: { label: string; value: string; hint?: string }) {
+function Metric({ label, value, hint, warn }: { label: string; value: string; hint?: string; warn?: boolean }) {
   return (
-    <div className="metric">
+    <div className={`metric ${warn ? "warn" : ""}`}>
       <span className="label">{label}</span>
       <span className="value">{value}</span>
       {hint && <span className="hint">{hint}</span>}

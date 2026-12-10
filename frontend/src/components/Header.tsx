@@ -1,18 +1,19 @@
 import { setSpeed } from "../api";
 import { fmtDay, fmtPower, fmtTime } from "../format";
-import type { Snapshot } from "../types";
+import type { House, Snapshot } from "../types";
 
 const SPEEDS = [0, 1, 10, 60, 300, 900];
 
-export function Header({ snapshot, connected }: { snapshot: Snapshot | null; connected: boolean }) {
+export function Header({ house, snapshot, connected }: { house: House; snapshot: Snapshot | null; connected: boolean }) {
   const o = snapshot?.outdoor ?? {};
+  const b = snapshot?.boiler;
   return (
     <header className="header">
       <div className="brand">
         <span className="logo">⌂</span>
         <div>
           <h1>Smart Home Digital Twin</h1>
-          <p className="muted">Live virtual replica of a simulated 6-room house</p>
+          <p className="muted">Live virtual replica of a {house.name}: {house.description}</p>
         </div>
       </div>
 
@@ -28,9 +29,15 @@ export function Header({ snapshot, connected }: { snapshot: Snapshot | null; con
           </span>
         </div>
         <div className="stat">
-          <span className="label">House load</span>
+          <span className="label">Combi boiler</span>
+          <span className="value" title="Gas burnt now · flow temperature · gas used since start">
+            {b ? <>{b.firing ? "🔥" : "○"} {b.gas_kw.toFixed(1)} kW gas · {b.flow_temp.toFixed(0)}°C · {b.gas_m3.toFixed(2)} m³</> : "–"}
+          </span>
+        </div>
+        <div className="stat">
+          <span className="label">Electricity</span>
           <span className="value">
-            {snapshot ? fmtPower(snapshot.totals.power_w) : "–"} · {snapshot?.totals.energy_kwh.toFixed(1) ?? "–"} kWh
+            {snapshot ? fmtPower(snapshot.totals.power_w) : "–"} · {snapshot?.totals.electricity_kwh.toFixed(1) ?? "–"} kWh
           </span>
         </div>
       </div>
