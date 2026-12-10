@@ -29,3 +29,6 @@ export async function getForecast(room: string, whatIf?: { hvac_mode: HvacMode; 
   if (!res.ok) throw new Error(`forecast: ${res.status}`);
   return res.json();
 }
+
+export const commandDevice = (id: string, action: string, extra: Record<string, unknown> = {}) =>
+  post(`/api/devices/${id}`, { action, ...extra });

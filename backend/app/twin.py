@@ -1,8 +1,9 @@
 """The digital twin.
 
-It knows the flat only through:
-  * its own (imperfect) physics model of the flat, and
-  * the sensor telemetry arriving on the bus.
+It knows the house only through:
+  * its own (imperfect) physics model of the house,
+  * the device catalogue and network policy (what is installed where), and
+  * the sensor, device and router telemetry arriving on the bus.
 
 For every room it runs a state observer with two states: the estimated
 temperature and an *unexplained heat flow* Q_d (watts the model cannot account
@@ -27,10 +28,13 @@ from collections import deque
 from dataclasses import asdict, dataclass, field
 
 from .bus import Bus
+from .devices import DEVICE_BY_ID, DEVICES
 from .house import ROOMS, RoomSpec
+from .network import ZONE_IDS, decide, zone_of
 from .thermal import (
     BOILER_EFFICIENCY,
     BOILER_ELECTRIC_W,
+    GARAGE_DOOR_OPEN_UA,
     RoomThermal,
     absolute_humidity,
     build_thermal_model,
@@ -42,9 +46,9 @@ from .thermal import (
 )
 from .weather import baseline_outdoor_temp, clear_sky_irradiance, hour_of_day
 
-# The twin's model of the flat is "calibrated" but not perfect.
-MODEL_MISMATCH = {"capacity": 1.08, "ua_ext": 0.93, "ua_int": 1.10, "ua_flats": 1.1, "solar": 0.9, "radiator": 1.05}
-ASSUMED_OCCUPANT_W = 120.0  # motion sensor says "someone is here", not how many
+# The twin's model of the house is "calibrated" but not perfect.
+MODEL_MISMATCH = {"capacity": 1.08, "ua_ext": 0.93, "ua_int": 1.10, "ua_ground": 1.1, "solar": 0.9, "radiator": 1.05}
+ASSUMED_OCCUPANT_W = 110.0  # per person counted by the presence sensor
 
 OBSERVER_PERIOD_S = 1800.0
 OBSERVER_DAMPING = 0.8
@@ -71,6 +75,12 @@ RADIATOR_MIN_VALVE = 0.4
 
 HISTORY_POINTS = 24 * 60  # one day at one point per minute
 
+# Devices
+DEVICE_OFFLINE_S = 5 * 60.0
+GARAGE_DOOR_ALERT_S = 10 * 60.0
+COFFEE_WATER_LOW_PCT = 50
+BLOCKED_LOG = 40
+
 
 @dataclass
 class Alert:
@@ -84,6 +94,7 @@ class Alert:
     resolved_at: float | None = None
     magnitude_w: float | None = None
     diagnosis: str | None = None  # window | radiator | unknown
+    device: str | None = None  # set for device alerts
 
 
 @dataclass
@@ -123,6 +134,10 @@ class DigitalTwin:
         self.boiler: dict = {}
         self.alerts: deque[Alert] = deque(maxlen=50)
         self.electricity_kwh = 0.0
+        self.devices: dict[str, dict] = {}
+        self.device_events: deque[dict] = deque(maxlen=60)
+        self._device_alerts: dict[tuple[str, str], Alert] = {}
+        self.net = self._empty_net()
         self._gas_start: float | None = None
         self._boiler_ts: float | None = None
         self.seq = 0
@@ -132,6 +147,9 @@ class DigitalTwin:
         bus.subscribe("house/boiler/telemetry", self._on_boiler)
         bus.subscribe("house/+/telemetry", self._on_room_telemetry)
         bus.subscribe("house/+/state", self._on_room_state)
+        bus.subscribe("devices/+/state", self._on_device_state)
+        bus.subscribe("devices/+/event", self._on_device_event)
+        bus.subscribe("house/network/flows", self._on_flows)
 
     # --- commands -----------------------------------------------------------------
 
@@ -142,6 +160,9 @@ class DigitalTwin:
         if setpoint is not None:
             payload["setpoint"] = setpoint
         self.bus.publish(f"house/{room_id}/cmd", payload)
+
+    def command_device(self, device_id: str, payload: dict) -> None:
+        self.bus.publish(f"devices/{device_id}/set", payload)
 
     # --- ingestion ----------------------------------------------------------------
 
@@ -156,6 +177,130 @@ class DigitalTwin:
         self._boiler_ts = msg["ts"]
         self.boiler = msg
 
+    # --- devices and network -------------------------------------------------------
+
+    @staticmethod
+    def _empty_net() -> dict:
+        return {"ts": None, "pairs": {}, "pairs_last": {}, "allowed": 0, "denied": 0, "mismatch": 0,
+                "device_bytes": {}, "device_bytes_last": {}, "blocked": deque(maxlen=BLOCKED_LOG)}
+
+    def _on_device_state(self, topic: str, msg: dict) -> None:
+        did = topic.split("/")[1]
+        if did not in DEVICE_BY_ID:
+            return
+        prev = self.devices.get(did)
+        if prev and msg["ts"] > prev["ts"]:
+            self.electricity_kwh += msg["power_w"] * (msg["ts"] - prev["ts"]) / 3.6e6
+        self.devices[did] = msg
+        self._check_device(did, msg)
+
+    def _on_device_event(self, topic: str, msg: dict) -> None:
+        did = topic.split("/")[1]
+        spec = DEVICE_BY_ID.get(did)
+        if spec is None:
+            return
+        self.device_events.append({"device": did, "name": spec.name, **msg})
+
+    def _device_alert(self, did: str, kind: str, active: bool, ts: float, title: str = "", detail: str = "",
+                      severity: str = "warning") -> None:
+        key = (did, kind)
+        if active and key not in self._device_alerts:
+            self._alert_seq += 1
+            spec = DEVICE_BY_ID[did]
+            alert = Alert(self._alert_seq, spec.room or "outdoor", kind, severity, title, detail, ts, device=did)
+            self._device_alerts[key] = alert
+            self.alerts.append(alert)
+        elif not active and key in self._device_alerts:
+            self._device_alerts.pop(key).resolved_at = ts
+
+    def _check_device(self, did: str, m: dict) -> None:
+        spec, ts = DEVICE_BY_ID[did], m["ts"]
+        if spec.kind == "coffee_maker":
+            self._device_alert(did, "coffee_water", m["water_pct"] < COFFEE_WATER_LOW_PCT, ts,
+                               "Coffee maker needs water",
+                               f"The tank is at {m['water_pct']:.0f}%: not enough for tomorrow's scheduled brew.")
+        elif spec.kind == "smoke":
+            self._device_alert(did, "smoke", bool(m["alarm"]), ts, "Smoke alarm",
+                               f"{spec.name} in the {spec.room} is sounding.", "critical")
+            self._device_alert(did, "co", m["co_ppm"] >= 50, ts, "Carbon monoxide",
+                               f"CO at {m['co_ppm']} ppm in the {spec.room}: ventilate now.", "critical")
+        elif spec.kind == "leak":
+            self._device_alert(did, "leak", bool(m["wet"]), ts, "Water leak",
+                               f"{spec.name} in the {spec.room} is wet.", "critical")
+        elif spec.kind == "garage_door":
+            since = ts - m.get("changed_at", ts)
+            self._device_alert(did, "garage_open", m["open"] and since > GARAGE_DOOR_ALERT_S, ts,
+                               "Garage door left open", f"Open for {since / 60:.0f} min.")
+        elif spec.kind == "nas":
+            self._device_alert(did, "nas_full", m["used_gb"] > 7000, ts, "NAS almost full",
+                               f"{m['used_gb']:.0f} GB of 8000 GB used.")
+
+    def _check_offline(self, ts: float) -> None:
+        for did, m in self.devices.items():
+            spec = DEVICE_BY_ID[did]
+            if spec.kind == "phone":
+                continue
+            silent = ts - m["ts"] > DEVICE_OFFLINE_S or not m.get("online", True)
+            self._device_alert(did, "offline", silent, ts, "Device offline",
+                               f"{spec.name} has not reported for {(ts - m['ts']) / 60:.0f} min.")
+
+    def _on_flows(self, topic: str, msg: dict) -> None:
+        net, ts = self.net, msg["ts"]
+        if net["ts"] is not None and ts < net["ts"]:
+            self.net = net = self._empty_net()
+        net["ts"] = ts
+        pairs_last: dict[str, int] = {}
+        dev_last: dict[str, int] = {}
+        for f in msg["flows"]:
+            src, dst = f["src"], f["dst"]
+            try:
+                pair = f"{zone_of(src)}>{zone_of(dst)}"
+            except KeyError:
+                pair = "unknown"
+            allowed = f["action"] == "allow"
+            if allowed:
+                net["allowed"] += 1
+                pairs_last[pair] = pairs_last.get(pair, 0) + f["bytes"]
+                for d in (src, dst):
+                    if d in DEVICE_BY_ID:
+                        dev_last[d] = dev_last.get(d, 0) + f["bytes"]
+            else:
+                net["denied"] += 1
+                net["blocked"].append({"ts": ts, **{k: f[k] for k in ("src", "dst", "port", "reason")}})
+            # The twin checks the router's decisions against the intended policy.
+            expected, _ = decide(src, dst, f["port"]) if (src in DEVICE_BY_ID or ":" in src) else (False, "")
+            if expected != allowed:
+                net["mismatch"] += 1
+        net["pairs_last"], net["device_bytes_last"] = pairs_last, dev_last
+        for k, v in pairs_last.items():
+            net["pairs"][k] = net["pairs"].get(k, 0) + v
+        for k, v in dev_last.items():
+            net["device_bytes"][k] = net["device_bytes"].get(k, 0) + v
+        self._check_offline(ts)
+
+    def network_view(self) -> dict:
+        net = self.net
+        span = 60.0
+        return {
+            "ts": net["ts"],
+            "pairs_kbps": {k: round(v * 8 / span / 1000, 1) for k, v in net["pairs_last"].items()},
+            "pairs_total_mb": {k: round(v / 1e6, 1) for k, v in net["pairs"].items()},
+            "device_kbps": {k: round(v * 8 / span / 1000, 1) for k, v in net["device_bytes_last"].items()},
+            "allowed": net["allowed"],
+            "denied": net["denied"],
+            "policy_mismatch": net["mismatch"],
+            "blocked": list(reversed(net["blocked"])),
+            "zones": {z: [d.id for d in DEVICES if d.zone == z] for z in ZONE_IDS},
+        }
+
+    def _device_heat_correction(self, room_id: str) -> float:
+        """Metered power that does *not* heat the room (e.g. the EV charger fills the car battery)."""
+        corr = 0.0
+        for d in DEVICES:
+            if d.room == room_id and d.heat_fraction < 1.0 and d.id in self.devices:
+                corr += self.devices[d.id]["power_w"] * (1.0 - d.heat_fraction)
+        return corr
+
     def _on_room_state(self, topic: str, msg: dict) -> None:
         rt = self.rooms.get(topic.split("/")[1])
         if rt and rt.telemetry:
@@ -169,7 +314,7 @@ class DigitalTwin:
         ts, measured = msg["ts"], msg["temperature"]
 
         if rt.last_ts is not None and ts < rt.last_ts:
-            self._reset(ts)  # the flat restarted with a fresh clock
+            self._reset(ts)  # the house restarted with a fresh clock
         elif rt.last_ts is not None and ts - rt.last_ts > 3600:
             rt.t_hat = None  # long outage: re-initialise from the sensor
 
@@ -182,7 +327,6 @@ class DigitalTwin:
             dt = ts - rt.last_ts
             if dt <= 0:
                 return
-            self.electricity_kwh += msg["power_w"] * dt / 3.6e6
             self._observe(rt, msg, dt)
             self._detect(rt, msg, dt, ts)
 
@@ -205,6 +349,11 @@ class DigitalTwin:
 
     def _reset(self, ts: float) -> None:
         """Start the twin over (all rooms); bumps ``epoch`` so clients reload."""
+        for key in list(self._device_alerts):
+            self._device_alerts.pop(key).resolved_at = ts
+        self.devices.clear()
+        self.device_events.clear()
+        self.net = self._empty_net()
         for rt in self.rooms.values():
             rt.t_hat, rt.last_ts, rt.last_occupied_ts = None, None, None
             rt.q_dist = rt.q_dist_smooth = rt.q_dist_slow = 0.0
@@ -233,12 +382,15 @@ class DigitalTwin:
     def _modelled_heat(self, rt: RoomTwin, temp: float, msg: dict) -> tuple[float, float]:
         """(total modelled heat flow, expected radiator output) in W."""
         neighbours = {rid: self._room_temp(rid) for rid in rt.model.ua_int}
+        extra_ua = 0.0
+        if rt.spec.id == "garage" and self.devices.get("garage_door", {}).get("open"):
+            extra_ua = GARAGE_DOOR_OPEN_UA * MODEL_MISMATCH["ua_ext"]
         q = passive_heat_flow(
             temp, neighbours, self._t_out(msg["ts"]), self.outdoor.get("irradiance", 0.0),
-            hour_of_day(msg["ts"]), rt.spec, rt.model,
+            hour_of_day(msg["ts"]), rt.spec, rt.model, extra_ua,
         )
-        q += msg["power_w"]  # appliances end up as heat
-        q += ASSUMED_OCCUPANT_W if msg["occupancy"] else 0.0
+        q += msg["power_w"] - self._device_heat_correction(rt.spec.id)  # appliances end up as heat
+        q += ASSUMED_OCCUPANT_W * msg.get("people", 1 if msg["occupancy"] else 0)
         q_rad = radiator_output(rt.model.radiator_w, msg["valve"] / 100, self._water_temp(msg["ts"]), temp)
         return q + q_rad, q_rad
 
@@ -337,7 +489,8 @@ class DigitalTwin:
             if alert.diagnosis != "window" or humid_signature:
                 evidence = (f"its air moisture fell from {peak:.1f} to {now:.1f} g/m³" if humid_signature else
                             f"more than its radiator could supply ({expected / 1000:.1f} kW at the current valve)")
-                door = " and the balcony door" if rt.spec.id == "living" else ""
+                door = {"living": " and the garden door", "hall": " and the front door",
+                        "garage": " and the garage door"}.get(rt.spec.id, "")
                 alert.detail = (f"{name} is losing about {loss / 1000:.1f} kW more heat than the model predicts, "
                                 f"{evidence}. Fresh outdoor air is coming in: check the windows{door}.")
             alert.diagnosis, alert.title = "window", "Window or door open"
@@ -392,8 +545,9 @@ class DigitalTwin:
             s = {"hvac_mode": rt.telemetry["hvac_mode"], "setpoint": rt.telemetry["setpoint"]}
             s.update({k: v for k, v in overrides.get(rid, {}).items() if v is not None})
             settings[rid] = s
-        appliances = {rid: rt.telemetry["power_w"] for rid, rt in self.rooms.items()}
-        people = {rid: ASSUMED_OCCUPANT_W if rt.telemetry["occupancy"] else 0.0 for rid, rt in self.rooms.items()}
+        appliances = {rid: rt.telemetry["power_w"] - self._device_heat_correction(rid) for rid in self.rooms}
+        base_electric_w = sum(m["power_w"] for m in self.devices.values())
+        people = {rid: ASSUMED_OCCUPANT_W * rt.telemetry.get("people", 0) for rid, rt in self.rooms.items()}
         # Keep what the twin has learned about each room. A faulty radiator scales
         # with its output, so carry that as a ratio; anything else as watts.
         ratios = {rid: rt.delivery_ratio for rid, rt in self.rooms.items()}
@@ -428,11 +582,10 @@ class DigitalTwin:
                 q += appliances[rid] + people[rid] + q_rad + losses[rid]
                 new_temps[rid] = temps[rid] + step_s * q / rt.model.capacity
                 heat_j += q_rad * step_s
-                electric_j += appliances[rid] * step_s
                 if (reached[rid] is None and s["hvac_mode"] == "heat"
                         and abs(new_temps[rid] - s["setpoint"]) < 0.3):
                     reached[rid] = round((t - t0) / 60)
-            electric_j += BOILER_ELECTRIC_W * step_s if firing else 0.0
+            electric_j += (base_electric_w + (BOILER_ELECTRIC_W if firing else 0.0)) * step_s
             temps = new_temps
             if k % sample_every == 0:
                 times.append(t)
@@ -451,13 +604,12 @@ class DigitalTwin:
 
     def snapshot(self) -> dict:
         rooms = {}
-        electric_w = float(self.boiler.get("electric_w", 0))
+        electric_w = float(self.boiler.get("electric_w", 0)) + sum(m["power_w"] for m in self.devices.values())
         expected_heat = 0.0
         for rid, rt in self.rooms.items():
             if not rt.telemetry:
                 continue
             m = rt.telemetry
-            electric_w += m["power_w"]
             expected_heat += rt.radiator_expected
             rmse = (math.sqrt(sum(e * e for e in rt.innovations) / len(rt.innovations))
                     if rt.innovations else None)
@@ -498,6 +650,9 @@ class DigitalTwin:
             "rooms": rooms,
             "totals": {"power_w": round(electric_w), "electricity_kwh": round(self.electricity_kwh, 2)},
             "alerts": [asdict(a) for a in reversed(self.alerts)],
+            "devices": self.devices,
+            "device_events": list(reversed(self.device_events))[:30],
+            "network": self.network_view(),
         }
 
     def history_since(self, seq: int) -> list[dict]:

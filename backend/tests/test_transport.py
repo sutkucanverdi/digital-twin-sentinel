@@ -37,8 +37,8 @@ def test_control_topics_drive_the_house():
     bus.publish("sim/control/speed", {"speed": 7})  # invalid: ignored
     assert node.speed == 300
 
-    bus.publish("sim/control/scenario", {"action": "inject", "room": "bedroom", "kind": "window_open"})
-    assert status[-1]["faults"] == {"bedroom": ["window_open"]}
+    bus.publish("sim/control/scenario", {"action": "inject", "room": "master", "kind": "window_open"})
+    assert status[-1]["faults"] == {"master": ["window_open"]}
     bus.publish("sim/control/scenario", {"action": "inject", "room": "garage", "kind": "window_open"})
     bus.publish("sim/control/scenario", {"action": "clear", "room": None})
     assert status[-1]["faults"] == {}

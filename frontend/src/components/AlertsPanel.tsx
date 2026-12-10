@@ -1,13 +1,22 @@
 import { fmtDuration, fmtPower, fmtTime } from "../format";
+import { ICONS } from "../devices";
 import type { Alert, House } from "../types";
+import type { Selection } from "./FloorPlan";
+
+function icon(a: Alert, house: House) {
+  if (a.diagnosis === "window") return "🪟 ";
+  if (a.diagnosis === "radiator") return "♨ ";
+  if (a.device) return `${ICONS[house.devices.find((d) => d.id === a.device)?.kind ?? ""] ?? "•"} `;
+  return "";
+}
 
 export function AlertsPanel({ alerts, house, now, onSelect }: {
   alerts: Alert[];
   house: House;
   now: number | null;
-  onSelect: (room: string) => void;
+  onSelect: (s: Selection) => void;
 }) {
-  const names = Object.fromEntries(house.rooms.map((r) => [r.id, r.name]));
+  const names: Record<string, string> = { outdoor: "Outdoors", ...Object.fromEntries(house.rooms.map((r) => [r.id, r.name])) };
   const active = alerts.filter((a) => a.resolved_at == null);
   const resolved = alerts.filter((a) => a.resolved_at != null).slice(0, 8);
   return (
@@ -19,9 +28,9 @@ export function AlertsPanel({ alerts, house, now, onSelect }: {
       {alerts.length === 0 && <p className="muted">No anomalies detected yet. Try injecting a fault in the Scenario Lab.</p>}
       <ul>
         {[...active, ...resolved].map((a) => (
-          <li key={a.id} className={`alert ${a.resolved_at != null ? "resolved" : a.severity}`} onClick={() => onSelect(a.room)}>
+          <li key={a.id} className={`alert ${a.resolved_at != null ? "resolved" : a.severity}`} onClick={() => onSelect(a.device ? { type: "device", id: a.device } : { type: "room", id: a.room })}>
             <div className="alert-top">
-              <b>{a.diagnosis === "window" ? "🪟 " : a.diagnosis === "radiator" ? "♨ " : ""}{a.title}</b>
+              <b>{icon(a, house)}{a.title}</b>
               <span className="muted">{names[a.room]} · {fmtTime(a.started_at)}</span>
             </div>
             <p>{a.detail}</p>

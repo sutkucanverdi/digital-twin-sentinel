@@ -24,7 +24,7 @@ export function ScenarioLab({ house, selected, faults }: {
         <h2>Scenario lab</h2>
       </div>
       <p className="muted">
-        Break something in the <b>physical</b> flat. The twin isn't told: it has to notice from sensor data alone.
+        Break something in the <b>physical</b> house. The twin isn't told: it has to notice from sensor data alone.
       </p>
       <div className="lab-row">
         <select value={room} onChange={(e) => setRoom(e.target.value)}>

@@ -24,7 +24,9 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .bus import InMemoryBus, MqttBus, RateMeter, _BaseBus
-from .house import EXTRAS, FLAT, ROOM_BY_ID, ROOMS
+from .devices import DEVICE_BY_ID, DEVICES
+from .house import EXTRAS, HOUSE, ROOM_BY_ID, ROOMS
+from .network import describe as describe_network
 from .house_node import SIM_START, SPEEDS, HouseNode
 from .twin import DigitalTwin
 
@@ -120,6 +122,22 @@ class SpeedRequest(BaseModel):
     speed: int
 
 
+# What the dashboard may ask each kind of device to do.
+DEVICE_ACTIONS = {
+    "coffee_maker": {"brew", "refill", "set_schedule"},
+    "lock": {"lock", "unlock"},
+    "garage_door": {"open", "close"},
+    "light": {"on", "off"},
+    "ev_charger": {"start", "stop"},
+    "camera": {"privacy_on", "privacy_off"},
+}
+
+
+class DeviceCommand(BaseModel):
+    action: str
+    enabled: bool | None = None
+
+
 def _room_or_404(room_id: str) -> None:
     if room_id not in ROOM_BY_ID:
         raise HTTPException(404, f"unknown room '{room_id}'")
@@ -132,7 +150,31 @@ def _require_link() -> None:
 
 @app.get("/api/house")
 def get_house() -> dict:
-    return {**FLAT, "rooms": [r.to_dict() for r in ROOMS], "extras": EXTRAS}
+    return {**HOUSE, "rooms": [r.to_dict() for r in ROOMS], "extras": EXTRAS,
+            "devices": [d.to_dict() for d in DEVICES], "device_actions": {k: sorted(v) for k, v in DEVICE_ACTIONS.items()},
+            "network": describe_network()}
+
+
+@app.get("/api/devices")
+def get_devices() -> dict:
+    return {"catalogue": [d.to_dict() for d in DEVICES], "state": svc.twin.devices}
+
+
+@app.post("/api/devices/{device_id}")
+def command_device(device_id: str, cmd: DeviceCommand) -> dict:
+    spec = DEVICE_BY_ID.get(device_id)
+    if spec is None:
+        raise HTTPException(404, f"unknown device '{device_id}'")
+    if cmd.action not in DEVICE_ACTIONS.get(spec.kind, set()):
+        raise HTTPException(422, f"{spec.kind} does not accept '{cmd.action}'")
+    _require_link()
+    svc.twin.command_device(device_id, cmd.model_dump(exclude_none=True))
+    return {"ok": True}
+
+
+@app.get("/api/network")
+def get_network() -> dict:
+    return {**describe_network(), "live": svc.twin.network_view()}
 
 
 @app.get("/api/state")

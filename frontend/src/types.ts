@@ -4,6 +4,7 @@ export type FaultKind = "window_open" | "radiator_air";
 export interface RoomSpec {
   id: string;
   name: string;
+  floor: number;
   x: number;
   y: number;
   w: number;
@@ -15,7 +16,8 @@ export interface RoomSpec {
 }
 
 export interface Extra {
-  kind: "balcony" | "entrance";
+  kind: "garden" | "driveway" | "terrace" | "entrance" | "garage_door" | "stairs";
+  floor: number;
   x: number;
   y: number;
   w: number;
@@ -27,8 +29,80 @@ export interface House {
   description: string;
   width_m: number;
   depth_m: number;
+  floors: { level: number; name: string }[];
   rooms: RoomSpec[];
   extras: Extra[];
+  devices: DeviceSpec[];
+  device_actions: Record<string, string[]>;
+  network: NetworkInfo;
+}
+
+export type ZoneId = "main" | "iot" | "cameras" | "servers" | "infra" | "guest";
+
+export interface DeviceSpec {
+  id: string;
+  name: string;
+  kind: string;
+  zone: ZoneId;
+  room: string | null;
+  floor: number;
+  x: number;
+  y: number;
+  cloud: boolean;
+}
+
+/** Last reported state of a device: power plus kind-specific fields. */
+export type DeviceState = { ts: number; power_w: number; online?: boolean } & Record<string, unknown>;
+
+export interface DeviceEvent {
+  device: string;
+  name: string;
+  ts: number;
+  event: string;
+  by?: string;
+  reason?: string;
+  cups?: number;
+}
+
+export interface Zone {
+  id: ZoneId;
+  name: string;
+  ssid: string | null;
+  vlan: number;
+  security: string;
+  purpose: string;
+}
+
+export interface MatrixCell {
+  allow: boolean;
+  services: string[];
+  note: string;
+}
+
+export interface SecurityControl {
+  id: string;
+  name: string;
+  status: "simulated" | "planned" | "implemented";
+  detail: string;
+}
+
+export interface NetworkInfo {
+  zones: Zone[];
+  iot_isolation: { mode: "guest_ssid" | "second_router"; options: Record<string, string> };
+  matrix: { rows: ZoneId[]; cols: string[]; cells: Record<string, Record<string, MatrixCell>> };
+  controls: SecurityControl[];
+  devices: Record<ZoneId, string[]>;
+}
+
+export interface NetworkLive {
+  ts: number | null;
+  pairs_kbps: Record<string, number>;
+  pairs_total_mb: Record<string, number>;
+  device_kbps: Record<string, number>;
+  allowed: number;
+  denied: number;
+  policy_mismatch: number;
+  blocked: { ts: number; src: string; dst: string; port: number; reason: string }[];
 }
 
 export interface RoomLive {
@@ -51,7 +125,7 @@ export interface RoomLive {
 export interface Alert {
   id: number;
   room: string;
-  kind: "heat_loss" | "heat_gain" | "humidity";
+  kind: string; // heat_loss | heat_gain | humidity | device alerts (coffee_water, smoke, leak, offline, ...)
   severity: "warning" | "critical";
   title: string;
   detail: string;
@@ -59,6 +133,7 @@ export interface Alert {
   resolved_at: number | null;
   magnitude_w: number | null;
   diagnosis: "window" | "radiator" | "unknown" | null;
+  device: string | null;
 }
 
 export interface Boiler {
@@ -86,6 +161,9 @@ export interface Snapshot {
   alerts: Alert[];
   faults: Record<string, FaultKind[]>;
   link: Link;
+  devices: Record<string, DeviceState>;
+  device_events: DeviceEvent[];
+  network: NetworkLive;
 }
 
 export interface HistoryPoint {

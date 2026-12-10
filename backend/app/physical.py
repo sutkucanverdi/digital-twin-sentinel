@@ -1,9 +1,10 @@
-"""The "physical" flat: ground truth that stands in for real hardware.
+"""The "physical" house: ground truth that stands in for real hardware.
 
-It integrates the building physics in small time steps and behaves like a flat
-with smart-home sensors: every simulated minute it publishes noisy, quantised
-readings on the bus (room sensors, TRV valve positions, smart plugs, the boiler's
-gas meter, a weather station), and it obeys commands that arrive on the bus.
+It integrates the building physics in small time steps and behaves like a house
+full of smart devices: every simulated minute it publishes noisy, quantised
+readings on the bus (room sensors, TRV valve positions, per-room electricity
+sub-meters, every device's state, the boiler's gas meter, a weather station and
+the router's connection log), and it obeys commands that arrive on the bus.
 
 Faults (an open window, air trapped in a radiator) can be injected here. They are
 *hidden*: nothing about them is published, so the twin has to notice them from
@@ -15,11 +16,14 @@ import random
 from dataclasses import dataclass, field
 
 from .bus import Bus
+from .devices import Context, DeviceSim, make_devices
 from .house import ROOMS, RoomSpec, scheduled_occupancy
+from .network import decide
 from .thermal import (
     BOILER_ELECTRIC_W,
     BOILER_EFFICIENCY,
     BOILER_KW,
+    GARAGE_DOOR_OPEN_UA,
     GAS_KWH_PER_M3,
     PERSON_W,
     absolute_humidity,
@@ -38,7 +42,9 @@ STEP_S = 10.0
 TELEMETRY_PERIOD_S = 60.0
 FAULT_KINDS = ("window_open", "radiator_air")
 AIR_LOCKED_FACTOR = 0.3  # an air-locked radiator only gets warm at the bottom
-STOVE_W = 1200.0
+SETPOINTS = {"bathroom": 22.0, "ensuite": 22.0, "hall": 19.0, "landing": 19.0, "wc": 19.0, "gym": 18.0,
+             "master": 20.0, "bedroom2": 20.5, "bedroom3": 20.5}
+SHOWER_ROOMS = ("bathroom", "ensuite")
 
 # Moisture sources, g/h
 PERSON_MOISTURE = 55.0
@@ -59,6 +65,7 @@ class RoomState:
     acc_valve_s: float = 0.0
     acc_electric_j: float = 0.0
     acc_s: float = 0.0
+    devices: list[DeviceSim] = field(default_factory=list)
 
 
 class PhysicalHouse:
@@ -71,10 +78,17 @@ class PhysicalHouse:
         self.outdoor = self.weather.current(t0)
         self.rooms: dict[str, RoomState] = {}
         for spec in ROOMS:
-            temp = 19.0 + self.rng.uniform(-0.5, 0.5)
-            setpoint = {"bathroom": 22.0, "hall": 19.0, "bedroom": 20.0}.get(spec.id, 21.0)
-            self.rooms[spec.id] = RoomState(spec=spec, temperature=temp,
-                                            abs_humidity=absolute_humidity(45.0, temp), setpoint=setpoint)
+            heated = spec.radiator_w > 0
+            temp = (19.0 if heated else 9.0) + self.rng.uniform(-0.5, 0.5)
+            self.rooms[spec.id] = RoomState(spec=spec, temperature=temp, abs_humidity=absolute_humidity(45.0, temp),
+                                            hvac_mode="heat" if heated else "off",
+                                            setpoint=SETPOINTS.get(spec.id, 21.0))
+        self.devices = make_devices(self.rng)
+        for d in self.devices.values():
+            if d.spec.room:
+                self.rooms[d.spec.room].devices.append(d)
+        self._dev_acc_j = {i: 0.0 for i in self.devices}
+        self._flows: dict[tuple[str, str, int], int] = {}
         self.gas_m3_total = 0.0
         self._acc_heat_j = 0.0
         self._acc_firing_s = 0.0
@@ -82,6 +96,7 @@ class PhysicalHouse:
         self._carry = 0.0
         self._next_publish = t0 + TELEMETRY_PERIOD_S
         bus.subscribe("house/+/cmd", self._on_command)
+        bus.subscribe("devices/+/set", self._on_device_command)
 
     # --- public API -----------------------------------------------------------
 
@@ -130,26 +145,39 @@ class PhysicalHouse:
             heat = {rid: q * BOILER_KW * 1000 / demand for rid, q in heat.items()}
             demand = BOILER_KW * 1000
 
+        for s in self.rooms.values():
+            self._update_occupancy(s, hour, dt)
+        ctx = Context(self.t, hour, {rid: s.people for rid, s in self.rooms.items()}, self.outdoor.temperature)
+        for d in self.devices.values():
+            self._dev_acc_j[d.spec.id] += d.step(ctx, dt, self.rng) * dt
+            for src, dst, port, nbytes in d.traffic(ctx, dt, self.rng):
+                key = (src, dst, port)
+                self._flows[key] = self._flows.get(key, 0) + nbytes
+            self._flush_events(d)
+
         new_temps: dict[str, float] = {}
         for rid, s in self.rooms.items():
             spec, params = s.spec, self.model[rid]
-            self._update_occupancy(s, hour, dt)
-
-            cooking = rid == "kitchen" and s.people > 0
-            showering = rid == "bathroom" and s.people > 0 and 6.5 <= hour < 7.25
-            appliance_w = spec.base_load_w + (STOVE_W if cooking else 0.0)
+            cooking = any(d.spec.kind == "cooktop" and d.state.get("on") for d in s.devices)
+            showering = rid in SHOWER_ROOMS and s.people > 0 and scheduled_occupancy(spec.profile, hour) > 0
+            appliance_w = sum(d.power_w for d in s.devices)  # what the room's sub-meter sees
+            appliance_heat = sum(d.power_w * d.spec.heat_fraction for d in s.devices)
 
             window_open = "window_open" in s.faults
             extra_ua = window_open_ua(params.volume) if window_open else 0.0
+            if rid == "garage" and self.devices["garage_door"].state["open"]:
+                extra_ua += GARAGE_DOOR_OPEN_UA
             q = passive_heat_flow(
                 s.temperature, temps, self.outdoor.temperature, self.outdoor.irradiance,
                 hour, spec, params, extra_ua,
             )
-            q += s.people * PERSON_W + appliance_w + heat[rid]
+            q += s.people * PERSON_W + appliance_heat + heat[rid]
             new_temps[rid] = s.temperature + dt * q / params.capacity
 
             # moisture balance (g/m3)
             ach = params.ach + (8.0 if window_open else 0.0)
+            if rid == "garage" and self.devices["garage_door"].state["open"]:
+                ach += 20.0
             source_g_h = s.people * PERSON_MOISTURE
             source_g_h += SHOWER_MOISTURE if showering else 0.0
             source_g_h += COOKING_MOISTURE if cooking else 0.0
@@ -199,6 +227,11 @@ class PhysicalHouse:
         })
         self._acc_heat_j = self._acc_firing_s = self._acc_s = 0.0
 
+        # Devices first: the twin needs each device's power to read the room sub-meters.
+        for d in self.devices.values():
+            self._publish_device(d, self._dev_acc_j[d.spec.id] / TELEMETRY_PERIOD_S)
+            self._dev_acc_j[d.spec.id] = 0.0
+
         for rid, s in self.rooms.items():
             span = s.acc_s or 1.0
             valve = s.acc_valve_s / span
@@ -208,12 +241,41 @@ class PhysicalHouse:
                 "temperature": round(s.temperature + self.rng.gauss(0, 0.05), 1),
                 "humidity": round((rh + self.rng.gauss(0, 0.4)) * 2) / 2,
                 "occupancy": s.people > 0,
+                "people": s.people,  # mmWave presence sensor counts people
                 "hvac_mode": s.hvac_mode,
                 "setpoint": s.setpoint,
                 "valve": round(valve * 100, 1),  # TRV reports its average opening, %
                 "power_w": round(s.acc_electric_j / span),  # smart plugs / sub-meter
             })
             s.acc_valve_s = s.acc_electric_j = s.acc_s = 0.0
+
+        flows = []
+        for (src, dst, port), nbytes in sorted(self._flows.items()):
+            allowed, reason = decide(src, dst, port)
+            flows.append({"src": src, "dst": dst, "port": port, "bytes": nbytes,
+                          "action": "allow" if allowed else "deny", "reason": reason})
+        self._flows.clear()
+        self.bus.publish("house/network/flows", {"ts": self.t, "flows": flows})
+
+    def _publish_device(self, d: DeviceSim, power_w: float | None = None) -> None:
+        payload = {"ts": self.t, "power_w": round(d.power_w if power_w is None else power_w, 1)}
+        payload.update({k: v for k, v in d.state.items() if not k.startswith("_")})
+        self.bus.publish(f"devices/{d.spec.id}/state", payload)
+
+    def _flush_events(self, d: DeviceSim) -> None:
+        for _, event in d.events:
+            self.bus.publish(f"devices/{d.spec.id}/event", {"ts": self.t, **event})
+        d.events.clear()
+
+    def _on_device_command(self, topic: str, msg: dict) -> None:
+        d = self.devices.get(topic.split("/")[1])
+        if d is None or not isinstance(msg, dict):
+            return
+        ctx = Context(self.t, hour_of_day(self.t), {rid: s.people for rid, s in self.rooms.items()},
+                      self.outdoor.temperature)
+        d.command(msg, ctx)
+        self._flush_events(d)
+        self._publish_device(d)  # acknowledge with the new state
 
     def _on_command(self, topic: str, msg: dict) -> None:
         rid = topic.split("/")[1]

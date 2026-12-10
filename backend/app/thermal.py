@@ -2,11 +2,12 @@
 
 Each room is a lumped thermal capacitance (an RC network):
 
-    C dT/dt = UA_ext (T_ext - T) + UA_flats (T_flats - T) + sum_j UA_ij (T_j - T)
+    C dT/dt = UA_ext (T_out - T) + UA_ground (T_ground - T) + sum_j UA_ij (T_j - T)
               + Q_solar + Q_internal + Q_radiator
 
-T_ext is the outdoor air, or the unheated stairwell for walls that face it.
-T_flats is the neighbouring flats above and below.
+UA_ext covers exterior walls, windows, infiltration and any roof; UA_ground the
+slab on the ground; UA_ij the walls between rooms on a floor, the slabs between
+floors and the open stairwell.
 
 Heating is a gas combi boiler with one radiator per room. A smart thermostatic
 radiator valve (TRV) opens the valve in proportion to how far the room is below
@@ -23,17 +24,28 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-from .house import CEILING_M, RoomSpec, exterior_wall_length, shared_wall_length
+from .house import (
+    CEILING_M,
+    STAIR_LINKS,
+    RoomSpec,
+    exterior_wall_length,
+    ground_area,
+    roof_area,
+    shared_wall_length,
+    slab_area,
+)
 
 AIR_RHO_CP = 1.2 * 1005.0  # J/(m3 K)
 THERMAL_MASS_FACTOR = 8.0  # furniture + inner wall layers, relative to air alone
 U_WALL = 0.5  # W/(m2 K), exterior wall with 5 cm EPS insulation
 U_WINDOW = 2.4  # W/(m2 K), PVC double glazing
 U_INTERNAL = 1.8  # W/(m2 K), interior partition
-U_FLOOR_CEILING = 0.35  # W/(m2 K), slab to the flats above and below
+U_SLAB = 1.2  # W/(m2 K), floor/ceiling between the two floors
+U_ROOF = 0.25  # W/(m2 K), insulated roof / terrace slab
+U_GROUND = 0.35  # W/(m2 K), ground-floor slab
+GROUND_TEMP = 10.0  # soil under the house in winter
 SHGC = 0.5
-FLATS_TEMP = 20.0  # neighbours above and below are heated too
-STAIRWELL_TEMP = 12.0
+GARAGE_DOOR_OPEN_UA = 150.0  # W/K while the sectional door is up
 PERSON_W = 100.0
 WINDOW_OPEN_ACH = 8.0
 
@@ -51,8 +63,8 @@ GAS_KWH_PER_M3 = 10.64  # natural gas, gross calorific value
 @dataclass
 class RoomThermal:
     capacity: float  # J/K
-    ua_ext: float  # W/K, envelope conduction + infiltration
-    ua_flats: float  # W/K, through floor and ceiling
+    ua_ext: float  # W/K, walls, windows, roof, infiltration
+    ua_ground: float  # W/K, slab on the ground
     ua_int: dict[str, float]  # W/K to each neighbouring room
     solar_aperture: float  # m2, window area x SHGC
     radiator_w: float  # rating at ΔT 50 K
@@ -70,18 +82,22 @@ def build_thermal_model(rooms: list[RoomSpec], scale: dict[str, float] | None = 
     for r in rooms:
         wall_area = max(exterior_wall_length(r, rooms) * CEILING_M - r.window_m2, 0.0)
         ua_infiltration = r.ach * r.volume / 3600 * AIR_RHO_CP
-        ua_ext = (U_WALL * wall_area + U_WINDOW * r.window_m2 + ua_infiltration) * s("ua_ext")
+        ua_ext = ((r.wall_u or U_WALL) * wall_area + U_WINDOW * r.window_m2
+                  + U_ROOF * roof_area(r, rooms) + ua_infiltration) * s("ua_ext")
         ua_int = {}
         for o in rooms:
             if o.id == r.id:
                 continue
-            length = shared_wall_length(r, o)
-            if length > 0:
-                ua_int[o.id] = U_INTERNAL * length * CEILING_M * s("ua_int")
+            ua = U_INTERNAL * shared_wall_length(r, o) * CEILING_M + U_SLAB * slab_area(r, o)
+            for a, b, link in STAIR_LINKS:
+                if {a, b} == {r.id, o.id}:
+                    ua += link
+            if ua > 0:
+                ua_int[o.id] = ua * s("ua_int")
         model[r.id] = RoomThermal(
             capacity=r.volume * AIR_RHO_CP * THERMAL_MASS_FACTOR * s("capacity"),
             ua_ext=ua_ext,
-            ua_flats=2 * U_FLOOR_CEILING * r.area * s("ua_flats"),
+            ua_ground=U_GROUND * ground_area(r) * s("ua_ground"),
             ua_int=ua_int,
             solar_aperture=r.window_m2 * SHGC * s("solar"),
             radiator_w=r.radiator_w * s("radiator"),
@@ -117,10 +133,9 @@ def passive_heat_flow(
     params: RoomThermal,
     extra_ua: float = 0.0,
 ) -> float:
-    """Heat flow (W) into a room from envelope, neighbours, other flats and sun."""
-    t_ext = STAIRWELL_TEMP if room.exterior == "stairwell" else t_out
-    q = (params.ua_ext + extra_ua) * (t_ext - temp)
-    q += params.ua_flats * (FLATS_TEMP - temp)
+    """Heat flow (W) into a room from envelope, ground, neighbouring rooms and sun."""
+    q = (params.ua_ext + extra_ua) * (t_out - temp)
+    q += params.ua_ground * (GROUND_TEMP - temp)
     for other, ua in params.ua_int.items():
         q += ua * (neighbour_temps.get(other, temp) - temp)
     q += params.solar_aperture * irradiance * facing_factor(room.window_facing, hour)

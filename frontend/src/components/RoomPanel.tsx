@@ -71,7 +71,7 @@ export function RoomPanel({ spec, live, points }: { spec: RoomSpec; live?: RoomL
         <div>
           <h2>{spec.name}</h2>
           <p className="muted">
-            {spec.area_m2} m² · {spec.window_m2 ? `${spec.window_m2} m² window (${spec.window_facing})` : "no window"} · radiator {fmtPower(spec.radiator_w)} (ΔT50)
+            {spec.area_m2} m² · {spec.window_m2 ? `${spec.window_m2} m² window (${spec.window_facing})` : "no window"} · {spec.radiator_w ? `radiator ${fmtPower(spec.radiator_w)} (ΔT50)` : "unheated"}
           </p>
         </div>
         <span className={`pill ${live.status}`}>{live.status === "ok" ? "Nominal" : live.status === "alert" ? "Critical" : "Anomaly"}</span>
@@ -87,9 +87,13 @@ export function RoomPanel({ spec, live, points }: { spec: RoomSpec; live?: RoomL
         <Metric label="Heat delivered" value={live.heat_delivery_pct != null ? `${live.heat_delivery_pct}%` : "–"}
           hint={live.heat_delivery_pct != null ? "of what the radiator should give" : "radiator barely in use"}
           warn={live.heat_delivery_pct != null && live.heat_delivery_pct < 55} />
-        <Metric label="Occupancy" value={live.occupancy ? "Occupied" : "Empty"} hint={`plugs ${fmtPower(live.power_w)}`} />
+        <Metric label="Occupancy" value={live.occupancy ? "Occupied" : "Empty"} hint={`sub-meter ${fmtPower(live.power_w)}`} />
       </div>
 
+      {spec.radiator_w === 0 ? (
+        <p className="muted">No radiator here: the twin still models the room (the house around it, the open
+          garage door, the EV charger) and flags heat it can't explain.</p>
+      ) : <>
       <div className="controls">
         <div>
           <span className="label">Smart TRV</span>
@@ -108,7 +112,7 @@ export function RoomPanel({ spec, live, points }: { spec: RoomSpec; live?: RoomL
             onChange={(e) => setDraft({ ...current, setpoint: Number(e.target.value) })} />
         </div>
         <div className="apply">
-          <button className="primary" disabled={!dirty || busy} onClick={apply}>Apply to flat</button>
+          <button className="primary" disabled={!dirty || busy} onClick={apply}>Apply</button>
           <button disabled={!dirty} onClick={() => setDraft(null)}>Reset</button>
         </div>
       </div>
@@ -124,6 +128,7 @@ export function RoomPanel({ spec, live, points }: { spec: RoomSpec; live?: RoomL
         )}
         {dirty && <span className="muted"> (simulated by the twin, nothing sent yet)</span>}
       </div>
+      </>}
 
       <div className="chart-head">
         <h3>Temperature</h3>
