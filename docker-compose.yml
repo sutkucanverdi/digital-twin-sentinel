@@ -1,0 +1,34 @@
+services:
+  broker:
+    image: eclipse-mosquitto:2
+    ports:
+      - "1883:1883"   # MQTT
+      - "9001:9001"   # MQTT over WebSockets
+    volumes:
+      - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+    healthcheck:
+      test: ["CMD", "mosquitto_sub", "-t", "$$SYS/broker/uptime", "-C", "1", "-W", "3"]
+      interval: 5s
+      retries: 10
+
+  house:
+    build: .
+    command: ["python", "-m", "app.house_node"]
+    environment:
+      MQTT_HOST: broker
+    depends_on:
+      broker:
+        condition: service_healthy
+    restart: unless-stopped
+
+  twin:
+    build: .
+    environment:
+      TWIN_TRANSPORT: mqtt
+      MQTT_HOST: broker
+    ports:
+      - "8000:8000"
+    depends_on:
+      broker:
+        condition: service_healthy
+    restart: unless-stopped

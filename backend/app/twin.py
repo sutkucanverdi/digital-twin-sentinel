@@ -85,6 +85,7 @@ class DigitalTwin:
         self.alerts: deque[Alert] = deque(maxlen=50)
         self.energy_kwh = 0.0
         self.seq = 0
+        self.epoch = 0
         self._alert_seq = 0
         bus.subscribe("house/outdoor/telemetry", self._on_outdoor)
         bus.subscribe("house/+/telemetry", self._on_room_telemetry)
@@ -117,6 +118,11 @@ class DigitalTwin:
         rt = self.rooms[rid]
         ts, measured = msg["ts"], msg["temperature"]
 
+        if rt.last_ts is not None and ts < rt.last_ts:
+            self._reset(ts)  # the house restarted with a fresh clock
+        elif rt.last_ts is not None and ts - rt.last_ts > 3600:
+            rt.t_hat = None  # long outage: re-initialise from the sensor
+
         if rt.t_hat is None or rt.last_ts is None:
             rt.t_hat = measured
         else:
@@ -142,6 +148,18 @@ class DigitalTwin:
             "hvac_mode": msg["hvac_mode"],
             "q_dist_w": round(rt.q_dist_smooth),
         })
+
+    def _reset(self, ts: float) -> None:
+        """Start the twin over (all rooms); bumps ``epoch`` so clients reload."""
+        for rt in self.rooms.values():
+            rt.t_hat, rt.last_ts, rt.q_dist, rt.q_dist_smooth = None, None, 0.0, 0.0
+            rt.history.clear()
+            rt.innovations.clear()
+            rt.timers = {k: 0.0 for k in rt.timers}
+            for kind in list(rt.active):
+                self._resolve(rt, kind, ts)
+        self.energy_kwh = 0.0
+        self.epoch += 1
 
     # --- state estimation -----------------------------------------------------------
 

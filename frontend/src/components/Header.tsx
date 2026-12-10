@@ -45,8 +45,22 @@ export function Header({ snapshot, connected }: { snapshot: Snapshot | null; con
             </button>
           ))}
         </div>
-        <span className={`conn ${connected ? "on" : "off"}`}>{connected ? "● live" : "● offline"}</span>
+        <LinkStatus snapshot={snapshot} connected={connected} />
       </div>
     </header>
+  );
+}
+
+function LinkStatus({ snapshot, connected }: { snapshot: Snapshot | null; connected: boolean }) {
+  const link = snapshot?.link;
+  let cls = "on", text = "live";
+  if (!connected) [cls, text] = ["off", "twin service offline"];
+  else if (link && !link.broker_connected) [cls, text] = ["off", "broker unreachable"];
+  else if (link && !link.house_online) [cls, text] = ["warn", "house offline"];
+  const detail = link?.transport === "mqtt" ? `MQTT · ${link.msg_rate.toFixed(0)} msg/s` : "in-process bus";
+  return (
+    <span className={`conn ${cls}`} title="Twin ⇄ house link">
+      ● {text} <span className="muted">· {detail}</span>
+    </span>
   );
 }

@@ -48,6 +48,7 @@ button.ghost { background: transparent; }
 .conn { font-size: 12px; }
 .conn.on { color: var(--ok); }
 .conn.off { color: var(--crit); }
+.conn.warn { color: var(--warn); }
 
 .segmented { display: inline-flex; border: 1px solid #2c3a52; border-radius: 7px; overflow: hidden; }
 .segmented button { border: none; border-radius: 0; background: transparent; padding: 5px 10px; text-transform: capitalize; }

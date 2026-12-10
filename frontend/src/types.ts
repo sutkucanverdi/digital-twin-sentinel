@@ -55,6 +55,14 @@ export interface Snapshot {
   totals: { power_w: number; energy_kwh: number };
   alerts: Alert[];
   faults: Record<string, FaultKind[]>;
+  link: Link;
+}
+
+export interface Link {
+  transport: "memory" | "mqtt";
+  broker_connected: boolean;
+  house_online: boolean;
+  msg_rate: number;
 }
 
 export interface HistoryPoint {
