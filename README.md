@@ -403,3 +403,8 @@ console returns the frame cost, draw calls and shadow casters.
 
 3D models: [Kenney](https://kenney.nl) (Furniture Kit, Car Kit, Nature Kit). Textures and HDRI:
 [Poly Haven](https://polyhaven.com). All CC0; details in `frontend/public/ASSETS.md`.
+
+## License
+
+The code is released under the [MIT License](LICENSE). The third-party models, textures and HDRI keep
+their own CC0 license (see `frontend/public/ASSETS.md`).
