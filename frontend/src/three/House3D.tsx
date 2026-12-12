@@ -2,8 +2,17 @@ import { CameraControls, Environment, Html, PerformanceMonitor } from "@react-th
 import { Canvas, useFrame, useThree, type ThreeEvent } from "@react-three/fiber";
 import { memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
-import { ICONS, isActive, summary, ZONE_COLOR } from "../devices";
-import { humidityColor, powerColor, residualColor, temperatureColor } from "../format";
+import {
+  devicePinState,
+  isActive,
+  PIN_STATE_COLOR,
+  type PinHealthState,
+  summary,
+  ZONE_COLOR,
+} from "../devices";
+import { DeviceIcon } from "../components/DeviceIcon";
+import { type PinCardItem, type PinCardTarget, PinHoverCard } from "../components/PinHoverCard";
+import { fmtPower, fmtSignedPower, humidityColor, powerColor, residualColor, temperatureColor } from "../format";
 import type { DeviceSpec, House, RoomLive, RoomSpec, Selection, Snapshot, WorkMode, ZoneFilter, ZoneId } from "../types";
 import { Flows } from "./Flows";
 import { Car, FurnitureFloor, Person, RackLeds } from "./Furniture";
@@ -104,6 +113,134 @@ const _tmpColor = new THREE.Color();
 const _tmpBp = new THREE.Color();
 const _tmpLab = new THREE.Color();
 const _seenMats = new Set<THREE.Material>();
+const _projVec = new THREE.Vector3();
+const _camTarget = new THREE.Vector3();
+
+const PIN_SEVERITY_RANK: Record<PinHealthState, number> = {
+  attack: 5,
+  alert: 4,
+  warning: 3,
+  active: 2,
+  ok: 1,
+  offline: 0,
+};
+
+const CLUSTER_RADIUS_PX = 36;
+const PIN_BASE_RADIUS_PX = 16;
+const PIN_TAG_CLEARANCE_PX = 7;
+const PIN_MIN_DIST_PX = 34;
+const PIN_MAX_NUDGE_PX = 96;
+const TAG_PAD_PX = 6;
+
+const ROOM_NUDGES: readonly [number, number][] = [
+  [0, 0],
+  [0, -24],
+  [0, 24],
+  [0, -40],
+  [0, 40],
+  [-44, 0],
+  [44, 0],
+  [-42, -22],
+  [42, -22],
+  [-42, 22],
+  [42, 22],
+  [0, -58],
+  [0, 58],
+  [-66, -16],
+  [66, -16],
+  [-66, 16],
+  [66, 16],
+  [-68, -38],
+  [68, -38],
+  [-68, 38],
+  [68, 38],
+  [0, -78],
+  [0, 78],
+  [-92, 0],
+  [92, 0],
+];
+
+const ROOM_EXTENDED_NUDGES: readonly [number, number][] = [
+  [-92, -36],
+  [92, -36],
+  [-92, 36],
+  [92, 36],
+  [0, -100],
+  [0, 100],
+  [-118, 0],
+  [118, 0],
+  [-118, -48],
+  [118, -48],
+  [-118, 48],
+  [118, 48],
+  [0, -124],
+  [0, 124],
+  [-144, 0],
+  [144, 0],
+];
+
+// Radial fallback directions for nudging pins around tags (preferring above & right).
+const PIN_RING_DIRS: readonly [number, number][] = [
+  [0, -1],
+  [0.707, -0.707],
+  [1, 0],
+  [0.924, -0.383],
+  [0.383, -0.924],
+  [-0.707, -0.707],
+  [0.707, 0.707],
+  [-1, 0],
+  [0, 1],
+  [-0.707, 0.707],
+  [-0.383, -0.924],
+  [0.924, 0.383],
+];
+
+interface RoomLabelLayout {
+  dx: number;
+  dy: number;
+  hidden: boolean;
+}
+
+interface PinNudge {
+  dx: number;
+  dy: number;
+}
+
+interface ScreenLayoutState {
+  /** Representative deviceId -> ordered list of clustered deviceIds (length >= 2). */
+  clusters: Record<string, string[]>;
+  /** DeviceIds hidden because they are folded into another pin's cluster. */
+  clusteredHidden: Record<string, true>;
+  /** Screen-space nudge (px) applied to pins that would otherwise overlap a room tag. */
+  pinNudges: Record<string, PinNudge>;
+  /** Per-room nudge & overlap occlusion. */
+  roomLayouts: Record<string, RoomLabelLayout>;
+  sig: string;
+}
+
+const EMPTY_LAYOUT: ScreenLayoutState = {
+  clusters: {},
+  clusteredHidden: {},
+  pinNudges: {},
+  roomLayouts: {},
+  sig: "",
+};
+
+interface PinCardAnchor {
+  x: number;
+  y: number;
+  pinned: boolean;
+  deviceIds: string[];
+}
+
+function roomLabelValue(overlay: Overlay, mode: WorkMode, live?: RoomLive): { text: string; kind: Overlay } {
+  if (!live) return { text: "", kind: "model" };
+  const effective: Overlay = mode === "network" ? "model" : overlay;
+  if (effective === "humidity") return { text: `${Math.round(live.humidity)}%`, kind: "humidity" };
+  if (effective === "power") return { text: fmtPower(live.power_w), kind: "power" };
+  if (effective === "residual") return { text: fmtSignedPower(live.q_dist_w), kind: "residual" };
+  return { text: `${live.temperature.toFixed(1)}°C`, kind: effective };
+}
 
 function asCoffeePhase(v: unknown): CoffeePhase {
   return v === "brewing" || v === "keep_warm" ? v : "idle";
@@ -268,26 +405,235 @@ interface Props {
   zoneFilter?: ZoneFilter;
   mode?: WorkMode;
   allPins?: boolean;
+  drawerOpen?: boolean;
 }
 
 export function House3D(props: Props) {
   const [dpr, setDpr] = useState<[number, number]>([1, 1.5]);
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const [cardAnchor, setCardAnchor] = useState<PinCardAnchor | null>(null);
+  const hideTimerRef = useRef<number | null>(null);
+  const [wrapSize, setWrapSize] = useState({ w: 1280, h: 800 });
+
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el) return;
+    const measure = () => {
+      setWrapSize({ w: el.clientWidth || window.innerWidth, h: el.clientHeight || window.innerHeight });
+    };
+    measure();
+    if (typeof ResizeObserver !== "undefined") {
+      const ro = new ResizeObserver(measure);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    window.addEventListener("resize", measure);
+    return () => window.removeEventListener("resize", measure);
+  }, []);
+
+  const clearHideTimer = useCallback(() => {
+    if (hideTimerRef.current != null) {
+      window.clearTimeout(hideTimerRef.current);
+      hideTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => clearHideTimer(), [clearHideTimer]);
+
+  // Close hover/cluster card on Escape (both hovered and pinned).
+  useEffect(() => {
+    if (!cardAnchor) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopImmediatePropagation();
+        clearHideTimer();
+        setCardAnchor(null);
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [cardAnchor, clearHideTimer]);
+
+  // Close hover/cluster card when clicking anywhere outside the card or a device pin
+  // (including room tags, empty space, plinth, walls, or HUD controls).
+  useEffect(() => {
+    if (!cardAnchor) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.closest(".pin-card") || target.closest(".pin"))) return;
+      clearHideTimer();
+      setCardAnchor(null);
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    return () => window.removeEventListener("pointerdown", onPointerDown, true);
+  }, [cardAnchor, clearHideTimer]);
+
+  // Dismiss any open hover/cluster card on view, mode, selection, filter, layer or viewport changes.
+  useEffect(() => {
+    clearHideTimer();
+    setCardAnchor(null);
+  }, [
+    clearHideTimer,
+    props.view,
+    props.mode,
+    props.selected,
+    props.focusKey,
+    props.zoneFilter,
+    props.overlay,
+    props.allPins,
+    props.layers.devices,
+    wrapSize.w,
+    wrapSize.h,
+  ]);
+
+  const handlePinHover = useCallback((anchor: PinCardAnchor) => {
+    clearHideTimer();
+    setCardAnchor((prev) => {
+      if (prev?.pinned && !anchor.pinned) return prev;
+      if (
+        prev?.pinned &&
+        anchor.pinned &&
+        prev.deviceIds.length === anchor.deviceIds.length &&
+        prev.deviceIds.every((id, idx) => id === anchor.deviceIds[idx])
+      ) {
+        return null;
+      }
+      return anchor;
+    });
+  }, [clearHideTimer]);
+
+  const handlePinLeave = useCallback(() => {
+    clearHideTimer();
+    hideTimerRef.current = window.setTimeout(() => {
+      setCardAnchor((prev) => (prev?.pinned ? prev : null));
+    }, 180);
+  }, [clearHideTimer]);
+
+  const handleCardClose = useCallback(() => {
+    clearHideTimer();
+    setCardAnchor(null);
+  }, [clearHideTimer]);
+
+  const handlePickFromCard = useCallback((id: string) => {
+    clearHideTimer();
+    setCardAnchor(null);
+    props.onSelect({ type: "device", id });
+  }, [clearHideTimer, props]);
+
+  // Build live PinCardTarget from the hovered/pinned device IDs and latest snapshot.
+  const cardTarget = useMemo<PinCardTarget | null>(() => {
+    if (!cardAnchor || cardAnchor.deviceIds.length === 0) return null;
+    const { house, snapshot, mode = "home", zoneFilter = "all" } = props;
+    const roomById = Object.fromEntries(house.rooms.map((r) => [r.id, r.name]));
+    const zoneById = Object.fromEntries(house.network.zones.map((z) => [z.id, z.name]));
+    const devById = Object.fromEntries(house.devices.map((d) => [d.id, d]));
+
+    const threatByDev = new Map<string, string>();
+    for (const t of snapshot?.security?.active ?? []) {
+      if (t.resolved_at == null && t.device && !threatByDev.has(t.device)) {
+        threatByDev.set(t.device, t.title);
+      }
+    }
+    const alertByDev = new Map<string, { severity: "warning" | "critical"; title: string }>();
+    for (const a of snapshot?.alerts ?? []) {
+      if (a.resolved_at == null && a.device) {
+        const prev = alertByDev.get(a.device);
+        if (!prev || a.severity === "critical") {
+          alertByDev.set(a.device, { severity: a.severity, title: a.title });
+        }
+      }
+    }
+    const attackSet = new Set<string>();
+    for (const kind of snapshot?.faults?.network ?? []) {
+      const dev = house.attacks[kind]?.device;
+      if (dev) attackSet.add(dev);
+    }
+    const deniedSet = new Set<string>();
+    if (mode === "network" && zoneFilter === "blocked") {
+      for (const f of snapshot?.network?.flows ?? []) {
+        if (f.action === "deny") {
+          deniedSet.add(f.src);
+          deniedSet.add(f.dst);
+        }
+      }
+    }
+
+    const items: PinCardItem[] = [];
+    for (const id of cardAnchor.deviceIds) {
+      const spec = devById[id];
+      if (!spec) continue;
+      const st = snapshot?.devices[id];
+      const threatTitle = threatByDev.get(id);
+      const alertInfo = alertByDev.get(id);
+      const health = devicePinState(spec, st, {
+        threat: Boolean(threatTitle),
+        attack: attackSet.has(id),
+        alertSeverity: alertInfo?.severity ?? null,
+        blockedHit: deniedSet.has(id),
+      });
+      const stateLine = threatTitle ?? alertInfo?.title ?? summary(spec, st);
+      items.push({
+        id: spec.id,
+        name: spec.name,
+        kind: spec.kind,
+        roomName: spec.room ? (roomById[spec.room] ?? spec.room) : "Outdoors",
+        zone: spec.zone,
+        zoneName: zoneById[spec.zone] ?? spec.zone,
+        stateLine,
+        health,
+      });
+    }
+    if (!items.length) return null;
+    return { x: cardAnchor.x, y: cardAnchor.y, pinned: cardAnchor.pinned, items };
+  }, [cardAnchor, props]);
+
   return (
-    <Canvas
-      shadows
-      camera={{ position: [25, 21, 27], fov: 38, near: 0.5, far: 300 }}
-      dpr={dpr}
-      gl={{ powerPreference: "high-performance", antialias: true }}
-      onPointerMissed={() => props.onSelect(null)}
-    >
-      <PerformanceMonitor
-        onDecline={() => setDpr([1, 1])}
-        onIncline={() => setDpr([1, 1.5])}
+    <div ref={wrapRef} className="house-3d-wrap">
+      <Canvas
+        shadows
+        camera={{ position: [25, 21, 27], fov: 38, near: 0.5, far: 300 }}
+        dpr={dpr}
+        gl={{ powerPreference: "high-performance", antialias: true }}
+        onPointerMissed={() => {
+          setCardAnchor(null);
+          props.onSelect(null);
+        }}
+      >
+        <PerformanceMonitor
+          onDecline={() => setDpr([1, 1])}
+          onIncline={() => setDpr([1, 1.5])}
+        />
+        <Scene
+          {...props}
+          wrapRef={wrapRef}
+          cardOpen={cardAnchor !== null}
+          onPinHover={handlePinHover}
+          onPinLeave={handlePinLeave}
+          onCardClose={handleCardClose}
+        />
+        {PERF_ENABLED && <PerfProbe />}
+      </Canvas>
+      <PinHoverCard
+        target={cardTarget}
+        containerWidth={wrapSize.w}
+        containerHeight={wrapSize.h}
+        rightInset={props.drawerOpen && wrapSize.w > 1120 ? (wrapSize.w <= 1360 ? 420 : 480) : 0}
+        showZone={props.mode === "network"}
+        onSelectDevice={handlePickFromCard}
+        onClose={handleCardClose}
+        onMouseEnterCard={clearHideTimer}
+        onMouseLeaveCard={handlePinLeave}
       />
-      <Scene {...props} />
-      {PERF_ENABLED && <PerfProbe />}
-    </Canvas>
+    </div>
   );
+}
+
+interface SceneProps extends Props {
+  wrapRef: { current: HTMLDivElement | null };
+  cardOpen: boolean;
+  onPinHover: (anchor: PinCardAnchor) => void;
+  onPinLeave: () => void;
+  onCardClose: () => void;
 }
 
 function Scene({
@@ -302,15 +648,23 @@ function Scene({
   zoneFilter = "all",
   mode = "home",
   allPins = false,
-}: Props) {
+  wrapRef,
+  cardOpen,
+  onPinHover,
+  onPinLeave,
+  onCardClose,
+}: SceneProps) {
   const gl = useThree((s) => s.gl);
   const scene = useThree((s) => s.scene);
+  const camera = useThree((s) => s.camera);
+  const size = useThree((s) => s.size);
   const offsets = useRef<V3[]>(FLOOR_TARGETS[view].map((v) => [...v] as V3));
   const groups = [useRef<THREE.Group>(null), useRef<THREE.Group>(null)];
   const archRefs = [useRef<THREE.Group>(null), useRef<THREE.Group>(null)];
   const plinthRef = useRef<THREE.Group>(null);
   const controls = useRef<CameraControls>(null);
   const [upperVisible, setUpperVisible] = useState(view !== "ground");
+  const [screenLayout, setScreenLayout] = useState<ScreenLayoutState>(EMPTY_LAYOUT);
 
   const vacuumInitialPos = useMemo<V3>(() => {
     const v = house.devices.find((d) => d.kind === "vacuum");
@@ -324,12 +678,51 @@ function Scene({
   const sun = useRef<THREE.DirectionalLight>(null);
   const hemi = useRef<THREE.HemisphereLight>(null);
 
-  // Stabilise onSelect so memoised labels/pins never re-render due to inline callbacks.
+  // Stabilise callbacks so memoised labels/pins never re-render due to inline callbacks.
   const onSelectRef = useRef(onSelect);
   onSelectRef.current = onSelect;
   const stableOnSelect = useCallback((s: Selection | null) => {
     onSelectRef.current(s);
   }, []);
+
+  const onPinHoverRef = useRef(onPinHover);
+  onPinHoverRef.current = onPinHover;
+  const stableOnPinHover = useCallback((anchor: PinCardAnchor) => {
+    onPinHoverRef.current(anchor);
+  }, []);
+
+  const onPinLeaveRef = useRef(onPinLeave);
+  onPinLeaveRef.current = onPinLeave;
+  const stableOnPinLeave = useCallback(() => {
+    onPinLeaveRef.current();
+  }, []);
+
+  const onCardCloseRef = useRef(onCardClose);
+  onCardCloseRef.current = onCardClose;
+  const stableOnCardClose = useCallback(() => {
+    onCardCloseRef.current();
+  }, []);
+
+  // Track open hover/cluster card so camera drag, zoom, or fly immediately dismisses it.
+  const cardOpenRef = useRef(cardOpen);
+  cardOpenRef.current = cardOpen;
+  const cardCamSnapRef = useRef({
+    active: false,
+    pos: new THREE.Vector3(),
+    quat: new THREE.Quaternion(),
+  });
+
+  useEffect(() => {
+    const c = controls.current;
+    if (!c) return;
+    const onControlStart = () => {
+      if (cardOpenRef.current) stableOnCardClose();
+    };
+    c.addEventListener("controlstart", onControlStart);
+    return () => {
+      c.removeEventListener("controlstart", onControlStart);
+    };
+  }, [stableOnCardClose]);
 
   // Demand-driven shadow updates: disable autoUpdate and refresh on movement + 1 s safety tick.
   const shadowDirtyRef = useRef(true);
@@ -374,6 +767,35 @@ function Scene({
   useEffect(() => {
     shadowDirtyRef.current = true;
   }, [peopleSig, view]);
+
+  // Throttled screen-space layout state refs (no per-frame React state).
+  const lastScaleRef = useRef({ pin: -1, tag: -1 });
+  const lastLayoutCheckRef = useRef({ time: -Infinity, inputKey: "", resultSig: "" });
+  const layoutContextRef = useRef<{
+    pinHealth: Map<string, PinHealthState>;
+    pinVisible: Map<string, boolean>;
+    pinVisibleSig: string;
+    roomStatusSig: string;
+    roomsLive: Record<string, RoomLive>;
+    selected: Selection | null;
+    layers: Layers;
+    view: FloorView;
+    overlay: Overlay;
+    mode: WorkMode;
+    upperVisible: boolean;
+  }>({
+    pinHealth: new Map(),
+    pinVisible: new Map(),
+    pinVisibleSig: "",
+    roomStatusSig: "",
+    roomsLive: {},
+    selected: null,
+    layers,
+    view,
+    overlay,
+    mode,
+    upperVisible,
+  });
 
   // Smoothly move the floors, sun, and mode tone.
   useFrame(({ clock }, dt) => {
@@ -489,6 +911,438 @@ function Scene({
       shadowDirtyRef.current = false;
       lastShadowRefresh.current = now;
     }
+
+    // Clamp pin & room-label on-screen scale via CSS custom properties (no React state).
+    let camDist = 33.5;
+    if (controls.current) {
+      controls.current.getTarget(_camTarget);
+      camDist = camera.position.distanceTo(_camTarget);
+    } else {
+      camDist = camera.position.distanceTo(_camTarget.set(9, 0.8, 5.5));
+    }
+    const pinScale = Math.round(THREE.MathUtils.clamp(1 + (33.5 - camDist) * 0.0085, 0.88, 1.16) * 50) / 50;
+    const tagScale = Math.round(THREE.MathUtils.clamp(1 + (33.5 - camDist) * 0.007, 0.88, 1.14) * 50) / 50;
+    if (wrapRef.current && (pinScale !== lastScaleRef.current.pin || tagScale !== lastScaleRef.current.tag)) {
+      lastScaleRef.current.pin = pinScale;
+      lastScaleRef.current.tag = tagScale;
+      wrapRef.current.style.setProperty("--pin-scale", String(pinScale));
+      wrapRef.current.style.setProperty("--tag-scale", String(tagScale));
+    }
+
+    // Close any open hover/cluster card as soon as the camera moves or flies.
+    if (cardOpenRef.current) {
+      const snap = cardCamSnapRef.current;
+      if (!snap.active) {
+        snap.pos.copy(camera.position);
+        snap.quat.copy(camera.quaternion);
+        snap.active = true;
+      } else if (
+        camera.position.distanceToSquared(snap.pos) > 0.0025 ||
+        Math.abs(camera.quaternion.dot(snap.quat)) < 0.999985
+      ) {
+        snap.active = false;
+        stableOnCardClose();
+      }
+    } else if (cardCamSnapRef.current.active) {
+      cardCamSnapRef.current.active = false;
+    }
+
+    // Throttled screen-space decluttering:
+    // 1. Place room tags first with strict non-overlap.
+    // 2. Cluster pins, nudge any pin overlapping a room tag outside its box, or merge into nearest cluster.
+    const lc = layoutContextRef.current;
+    const camKey = [
+      Math.round(camera.position.x * 5),
+      Math.round(camera.position.y * 5),
+      Math.round(camera.position.z * 5),
+      Math.round(camera.quaternion.x * 50),
+      Math.round(camera.quaternion.y * 50),
+      Math.round(camera.quaternion.z * 50),
+      size.width,
+      size.height,
+      Math.round(offsets.current[1][1] * 4),
+      Math.round(offsets.current[1][2] * 4),
+      Math.round(vacuumPosRef.current[0] * 2),
+      Math.round(vacuumPosRef.current[2] * 2),
+      lc.pinVisibleSig,
+      lc.roomStatusSig,
+      lc.layers.devices ? 1 : 0,
+      lc.layers.labels ? 1 : 0,
+      lc.view,
+      lc.overlay,
+      lc.mode,
+      lc.selected ? `${lc.selected.type}:${lc.selected.id}` : "",
+    ].join("|");
+
+    const check = lastLayoutCheckRef.current;
+    const needInitial = check.time === -Infinity;
+    if (needInitial || (camKey !== check.inputKey && now - check.time >= 0.15)) {
+      check.time = now;
+      check.inputKey = camKey;
+
+      const clusters: Record<string, string[]> = {};
+      const clusteredHidden: Record<string, true> = {};
+      const pinNudges: Record<string, PinNudge> = {};
+      const roomLayouts: Record<string, RoomLabelLayout> = {};
+      const w = size.width;
+      const h = size.height;
+
+      const placedTags: { x1: number; y1: number; x2: number; y2: number }[] = [];
+
+      // 1. Room label placement (priority over device pins; tags must never overlap each other).
+      if (lc.layers.labels && w > 0 && h > 0) {
+        const roomPts: {
+          id: string;
+          sx: number;
+          sy: number;
+          bw: number;
+          bh: number;
+          prio: number;
+          mustShow: boolean;
+        }[] = [];
+        for (let i = 0; i < house.rooms.length; i++) {
+          const r = house.rooms[i];
+          const floorVis = r.floor === 0 ? lc.view !== "upper" : lc.upperVisible;
+          if (!floorVis) continue;
+          const off = offsets.current[r.floor];
+          _projVec
+            .set(r.x + r.w / 2 + off[0], WALL_HEIGHT + 0.45 + off[1], r.y + r.h / 2 + off[2])
+            .project(camera);
+          if (_projVec.z > 1) continue;
+          const sx = (_projVec.x * 0.5 + 0.5) * w;
+          const sy = (-_projVec.y * 0.5 + 0.5) * h;
+          const live = lc.roomsLive[r.id];
+          const status = live?.status ?? "ok";
+          const isSel = lc.selected?.type === "room" && lc.selected.id === r.id;
+          const prio =
+            (isSel ? 1000 : 0) +
+            (status === "alert" ? 500 : status === "warning" ? 250 : 0) +
+            r.area_m2;
+          const val = roomLabelValue(lc.overlay, lc.mode, live);
+          const people = Math.min(live?.people ?? 0, 4);
+          const nameW = r.name.length * 7.8 + 42;
+          const valW = val.text
+            ? val.text.length * 8.4 + (live?.heating ? 22 : 0) + (people > 0 ? 28 : 0) + 28
+            : 0;
+          const bw = Math.max(100, nameW, valW) * tagScale;
+          const bh = (val.text ? 52 : 32) * tagScale;
+          roomPts.push({ id: r.id, sx, sy, bw, bh, prio, mustShow: isSel || status !== "ok" });
+        }
+        roomPts.sort((a, b) => (b.prio - a.prio) || a.id.localeCompare(b.id));
+
+        const tagOverlaps = (x1: number, y1: number, x2: number, y2: number): boolean => {
+          for (let p = 0; p < placedTags.length; p++) {
+            const b = placedTags[p];
+            if (
+              x1 < b.x2 + TAG_PAD_PX &&
+              x2 > b.x1 - TAG_PAD_PX &&
+              y1 < b.y2 + TAG_PAD_PX &&
+              y2 > b.y1 - TAG_PAD_PX
+            ) {
+              return true;
+            }
+          }
+          return false;
+        };
+
+        const findTagSpot = (
+          item: (typeof roomPts)[number],
+          offsetsList: readonly [number, number][],
+        ): [number, number] | null => {
+          let fallbackOutOfView: [number, number] | null = null;
+          for (let n = 0; n < offsetsList.length; n++) {
+            const [ndx, ndy] = offsetsList[n];
+            const cx = item.sx + ndx;
+            const cy = item.sy + ndy;
+            const x1 = cx - item.bw / 2;
+            const y1 = cy - item.bh / 2;
+            const x2 = cx + item.bw / 2;
+            const y2 = cy + item.bh / 2;
+            if (tagOverlaps(x1, y1, x2, y2)) continue;
+            if (x1 >= 6 && x2 <= w - 6 && y1 >= 64 && y2 <= h - 16) {
+              return [ndx, ndy];
+            }
+            if (!fallbackOutOfView) fallbackOutOfView = [ndx, ndy];
+          }
+          return fallbackOutOfView;
+        };
+
+        for (let i = 0; i < roomPts.length; i++) {
+          const item = roomPts[i];
+          let chosen = findTagSpot(item, ROOM_NUDGES);
+          if (!chosen && item.mustShow) {
+            chosen = findTagSpot(item, ROOM_EXTENDED_NUDGES);
+          }
+          if (chosen) {
+            const cx = item.sx + chosen[0];
+            const cy = item.sy + chosen[1];
+            roomLayouts[item.id] = { dx: chosen[0], dy: chosen[1], hidden: false };
+            placedTags.push({
+              x1: cx - item.bw / 2,
+              y1: cy - item.bh / 2,
+              x2: cx + item.bw / 2,
+              y2: cy + item.bh / 2,
+            });
+          } else {
+            roomLayouts[item.id] = { dx: 0, dy: 0, hidden: true };
+          }
+        }
+      }
+
+      // 2. Device pin clustering + room-tag avoidance (nudge outside tag box or join nearest cluster).
+      if (lc.layers.devices && w > 0 && h > 0) {
+        const radiusPx = CLUSTER_RADIUS_PX * pinScale;
+        const radiusSq = radiusPx * radiusPx;
+        const pinGroups: {
+          id: string;
+          floor: number;
+          sx: number;
+          sy: number;
+          prio: number;
+          members: string[];
+        }[] = [];
+
+        for (let floor = 0; floor < 2; floor++) {
+          const floorVis = floor === 0 ? lc.view !== "upper" : lc.upperVisible;
+          if (!floorVis) continue;
+          const off = offsets.current[floor];
+          const pts: { id: string; sx: number; sy: number; prio: number }[] = [];
+          const list = pinDevicesByFloor[floor];
+          for (let i = 0; i < list.length; i++) {
+            const { spec, position } = list[i];
+            if (!lc.pinVisible.get(spec.id)) continue;
+            const p = spec.kind === "vacuum" ? vacuumPosRef.current : position;
+            _projVec.set(p[0] + off[0], p[1] + off[1] + 0.42, p[2] + off[2]).project(camera);
+            if (_projVec.z > 1) continue;
+            const sx = (_projVec.x * 0.5 + 0.5) * w;
+            const sy = (-_projVec.y * 0.5 + 0.5) * h;
+            const isSel = lc.selected?.type === "device" && lc.selected.id === spec.id;
+            const health = lc.pinHealth.get(spec.id) ?? "ok";
+            const prio = (isSel ? 100 : 0) + PIN_SEVERITY_RANK[health] * 10;
+            pts.push({ id: spec.id, sx, sy, prio });
+          }
+          pts.sort((a, b) => (b.prio - a.prio) || a.id.localeCompare(b.id));
+          const used = new Uint8Array(pts.length);
+          for (let i = 0; i < pts.length; i++) {
+            if (used[i]) continue;
+            used[i] = 1;
+            const anchor = pts[i];
+            const members = [anchor.id];
+            for (let j = i + 1; j < pts.length; j++) {
+              if (used[j]) continue;
+              const dx = pts[j].sx - anchor.sx;
+              const dy = pts[j].sy - anchor.sy;
+              if (dx * dx + dy * dy <= radiusSq) {
+                used[j] = 1;
+                members.push(pts[j].id);
+                clusteredHidden[pts[j].id] = true;
+              }
+            }
+            pinGroups.push({
+              id: anchor.id,
+              floor,
+              sx: anchor.sx,
+              sy: anchor.sy,
+              prio: anchor.prio,
+              members,
+            });
+          }
+        }
+
+        // Resolve overlaps with room tags and already-placed pins in priority order.
+        pinGroups.sort((a, b) => (b.prio - a.prio) || a.id.localeCompare(b.id));
+        const tagMargin = (PIN_BASE_RADIUS_PX + PIN_TAG_CLEARANCE_PX) * pinScale;
+        const pinMinDist = PIN_MIN_DIST_PX * pinScale;
+        const pinMinDistSq = pinMinDist * pinMinDist;
+        const maxNudge = PIN_MAX_NUDGE_PX * pinScale;
+        const placedPins: { id: string; floor: number; px: number; py: number; members: string[] }[] = [];
+
+        const hitTagAt = (px: number, py: number) => {
+          for (let t = 0; t < placedTags.length; t++) {
+            const tag = placedTags[t];
+            if (
+              px > tag.x1 - tagMargin &&
+              px < tag.x2 + tagMargin &&
+              py > tag.y1 - tagMargin &&
+              py < tag.y2 + tagMargin
+            ) {
+              return tag;
+            }
+          }
+          return null;
+        };
+
+        const hitPinAt = (px: number, py: number): boolean => {
+          for (let p = 0; p < placedPins.length; p++) {
+            const other = placedPins[p];
+            const dx = px - other.px;
+            const dy = py - other.py;
+            if (dx * dx + dy * dy < pinMinDistSq) return true;
+          }
+          return false;
+        };
+
+        const inViewport = (px: number, py: number): boolean =>
+          px >= 18 && px <= w - 18 && py >= 66 && py <= h - 18;
+
+        const findBestPinSpot = (
+          sx: number,
+          sy: number,
+          blockingTag: { x1: number; y1: number; x2: number; y2: number } | null,
+          maxDist: number,
+          requireViewport: boolean,
+        ): [number, number] | null => {
+          const cands: [number, number][] = [];
+          const step = pinMinDist;
+          if (blockingTag) {
+            const fx1 = blockingTag.x1 - tagMargin - 1;
+            const fx2 = blockingTag.x2 + tagMargin + 1;
+            const fy1 = blockingTag.y1 - tagMargin - 1;
+            const fy2 = blockingTag.y2 + tagMargin + 1;
+            const cx = Math.max(fx1, Math.min(fx2, sx));
+            const cy = Math.max(fy1, Math.min(fy2, sy));
+            // Prefer just above or to the right of the tag, then left/below & corners.
+            cands.push(
+              [cx, fy1],
+              [cx + step, fy1],
+              [cx - step, fy1],
+              [fx2, fy1],
+              [fx2, cy],
+              [fx2, cy - step],
+              [fx2, cy + step],
+              [fx1, fy1],
+              [fx1, cy],
+              [fx1, cy - step],
+              [fx1, cy + step],
+              [cx, fy2],
+              [cx + step, fy2],
+              [cx - step, fy2],
+              [fx2, fy2],
+              [fx1, fy2],
+              // Second row just outside in case another pin already took the closest edge slot.
+              [cx, fy1 - step],
+              [fx2 + step, cy],
+              [fx2 + step * 0.75, fy1 - step * 0.6],
+              [fx1 - step, cy],
+              [cx, fy2 + step],
+            );
+          }
+
+          const radii = [28, 46, 66, 86];
+          for (let ri = 0; ri < radii.length; ri++) {
+            const r = radii[ri] * pinScale;
+            if (r > maxDist) break;
+            for (let di = 0; di < PIN_RING_DIRS.length; di++) {
+              const [ux, uy] = PIN_RING_DIRS[di];
+              cands.push([sx + ux * r, sy + uy * r]);
+            }
+          }
+
+          let bestX = 0;
+          let bestY = 0;
+          let bestScore = Infinity;
+          for (let ci = 0; ci < cands.length; ci++) {
+            const [px, py] = cands[ci];
+            const dx = px - sx;
+            const dy = py - sy;
+            const dist = Math.hypot(dx, dy);
+            if (dist > maxDist) continue;
+            if (requireViewport && !inViewport(px, py)) continue;
+            if (hitTagAt(px, py) !== null) continue;
+            if (hitPinAt(px, py)) continue;
+            // Small offset first; gentle preference for above (dy <= 0) and right (dx >= 0).
+            const score = dist + (dy > 4 ? 14 : 0) + (dx < -4 ? 7 : 0);
+            if (score < bestScore) {
+              bestScore = score;
+              bestX = px;
+              bestY = py;
+            }
+          }
+          return bestScore < Infinity ? [bestX, bestY] : null;
+        };
+
+        for (let i = 0; i < pinGroups.length; i++) {
+          const g = pinGroups[i];
+          const blockingTag = hitTagAt(g.sx, g.sy);
+          const blockingPin = hitPinAt(g.sx, g.sy);
+          if (!blockingTag && !blockingPin) {
+            placedPins.push({ id: g.id, floor: g.floor, px: g.sx, py: g.sy, members: g.members });
+            continue;
+          }
+
+          const spot = findBestPinSpot(g.sx, g.sy, blockingTag, maxNudge, true);
+          if (spot) {
+            const ndx = Math.round(spot[0] - g.sx);
+            const ndy = Math.round(spot[1] - g.sy);
+            if (ndx !== 0 || ndy !== 0) {
+              pinNudges[g.id] = { dx: ndx, dy: ndy };
+            }
+            placedPins.push({ id: g.id, floor: g.floor, px: g.sx + ndx, py: g.sy + ndy, members: g.members });
+            continue;
+          }
+
+          // Could not fit cleanly outside the tag within maxNudge: join the nearest cluster on the same floor.
+          let nearest: (typeof placedPins)[number] | null = null;
+          let nearestDistSq = Infinity;
+          for (let p = 0; p < placedPins.length; p++) {
+            const cand = placedPins[p];
+            if (cand.floor !== g.floor) continue;
+            const dx = cand.px - g.sx;
+            const dy = cand.py - g.sy;
+            const dSq = dx * dx + dy * dy;
+            if (dSq < nearestDistSq) {
+              nearestDistSq = dSq;
+              nearest = cand;
+            }
+          }
+
+          if (nearest) {
+            for (let m = 0; m < g.members.length; m++) {
+              nearest.members.push(g.members[m]);
+              clusteredHidden[g.members[m]] = true;
+            }
+            continue;
+          }
+
+          // Fallback if this is the very first pin on its floor: allow wider nudge so it never covers a tag.
+          const wideSpot = findBestPinSpot(g.sx, g.sy, blockingTag, maxNudge * 2.2, false);
+          if (wideSpot) {
+            const ndx = Math.round(wideSpot[0] - g.sx);
+            const ndy = Math.round(wideSpot[1] - g.sy);
+            if (ndx !== 0 || ndy !== 0) pinNudges[g.id] = { dx: ndx, dy: ndy };
+            placedPins.push({ id: g.id, floor: g.floor, px: g.sx + ndx, py: g.sy + ndy, members: g.members });
+          } else {
+            placedPins.push({ id: g.id, floor: g.floor, px: g.sx, py: g.sy, members: g.members });
+          }
+        }
+
+        for (let p = 0; p < placedPins.length; p++) {
+          const item = placedPins[p];
+          if (item.members.length > 1) {
+            clusters[item.id] = item.members;
+          }
+        }
+      }
+
+      const cSig = Object.entries(clusters)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([k, v]) => `${k}:${v.join(",")}`)
+        .join(";");
+      const nSig = Object.entries(pinNudges)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([k, v]) => `${k}:${v.dx},${v.dy}`)
+        .join(";");
+      const rSig = Object.entries(roomLayouts)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([k, v]) => `${k}:${v.dx},${v.dy},${v.hidden ? 1 : 0}`)
+        .join(";");
+      const resultSig = `${cSig}#${nSig}#${rSig}`;
+      if (resultSig !== check.resultSig) {
+        check.resultSig = resultSig;
+        if (cardOpenRef.current) stableOnCardClose();
+        setScreenLayout({ clusters, clusteredHidden, pinNudges, roomLayouts, sig: resultSig });
+      }
+    }
   });
 
   // Fly the camera to whatever was selected (or back to the overview).
@@ -564,16 +1418,24 @@ function Scene({
     return set;
   }, [snapshot?.security?.active]);
 
-  // Devices with active alerts or security threats.
-  const alertDevices = useMemo(() => {
+  // Devices with active alerts or security threats (plus highest alert severity per device).
+  const { alertDevices, alertSeverityByDevice } = useMemo(() => {
     const set = new Set<string>();
+    const sev = new Map<string, "warning" | "critical">();
     for (const a of snapshot?.alerts ?? []) {
-      if (a.resolved_at == null && a.device) set.add(a.device);
+      if (a.resolved_at == null && a.device) {
+        set.add(a.device);
+        const prev = sev.get(a.device);
+        if (!prev || a.severity === "critical") sev.set(a.device, a.severity);
+      }
     }
     for (const t of snapshot?.security?.active ?? []) {
-      if (t.resolved_at == null && t.device) set.add(t.device);
+      if (t.resolved_at == null && t.device) {
+        set.add(t.device);
+        sev.set(t.device, "critical");
+      }
     }
-    return set;
+    return { alertDevices: set, alertSeverityByDevice: sev };
   }, [snapshot?.alerts, snapshot?.security?.active]);
 
   // Devices involved in active cyber attacks (shown in lab mode).
@@ -636,6 +1498,46 @@ function Scene({
     return false;
   };
 
+  // Precompute per-device pin visibility & health for both rendering and screen-space clustering.
+  const pinHealthMap = new Map<string, PinHealthState>();
+  const pinVisibleMap = new Map<string, boolean>();
+  let pinVisibleSig = "";
+  for (let floor = 0; floor < 2; floor++) {
+    const floorShown = showFloor(floor);
+    for (const { spec: d } of pinDevicesByFloor[floor]) {
+      const vis = layers.devices && floorShown && shouldShowPin(d);
+      const st = devicesOn[d.id];
+      const blockedHit = mode === "network" && effectiveZoneFilter === "blocked" && deniedDevices.has(d.id);
+      const health = devicePinState(d, st, {
+        threat: threatDevices.has(d.id),
+        attack: attackDevices.has(d.id),
+        alertSeverity: alertSeverityByDevice.get(d.id) ?? null,
+        blockedHit,
+      });
+      pinHealthMap.set(d.id, health);
+      pinVisibleMap.set(d.id, vis);
+      if (vis) pinVisibleSig += `${d.id}:${health[0]},`;
+    }
+  }
+  let roomStatusSig = "";
+  for (const r of house.rooms) {
+    const rl = snapshot?.rooms[r.id];
+    roomStatusSig += `${rl ? rl.status[0] : "-"}${rl?.heating ? 1 : 0}${(rl?.people ?? 0) > 0 ? 1 : 0}`;
+  }
+  layoutContextRef.current = {
+    pinHealth: pinHealthMap,
+    pinVisible: pinVisibleMap,
+    pinVisibleSig,
+    roomStatusSig,
+    roomsLive: snapshot?.rooms ?? {},
+    selected,
+    layers,
+    view,
+    overlay,
+    mode,
+    upperVisible,
+  };
+
   return (
     <>
       <color ref={bgRef} attach="background" args={[irradiance > 50 ? "#1a2436" : "#0b1120"]} />
@@ -668,12 +1570,14 @@ function Scene({
                 overlay={overlay}
                 selected={selected}
                 onSelect={stableOnSelect}
+                onCardClose={stableOnCardClose}
                 blink={blink}
                 labels={layers.labels && floorShown}
                 dimmed={floor === 0 && view === "upper"}
                 mode={mode}
                 toneRef={toneRef}
                 roomZones={roomZones}
+                roomLayouts={screenLayout.roomLayouts}
                 zoneFilter={effectiveZoneFilter}
                 shadowDirtyRef={shadowDirtyRef}
                 vacuumPosRef={vacuumPosRef}
@@ -681,7 +1585,7 @@ function Scene({
               />
             </group>
             {pinDevicesByFloor[floor].map(({ spec: d, position }) => {
-              const visible = layers.devices && floorShown && shouldShowPin(d);
+              const visible = pinVisibleMap.get(d.id) ?? false;
               const st = devicesOn[d.id];
               const isSel = selected?.type === "device" && selected.id === d.id;
               const blockedHit = mode === "network" && effectiveZoneFilter === "blocked" && deniedDevices.has(d.id);
@@ -690,21 +1594,42 @@ function Scene({
                   ? !blockedHit && d.id !== "router"
                   : effectiveZoneFilter !== "all" && d.zone !== effectiveZoneFilter
               );
+              const clusterIds = screenLayout.clusters[d.id];
+              const clusteredHidden = Boolean(screenLayout.clusteredHidden[d.id]);
+              const pinNudge = screenLayout.pinNudges[d.id];
+              let pinHealth = pinHealthMap.get(d.id) ?? "ok";
+              let clusterHasThreat = threatDevices.has(d.id);
+              if (clusterIds && clusterIds.length > 1) {
+                for (const cid of clusterIds) {
+                  const ch = pinHealthMap.get(cid) ?? "ok";
+                  if (PIN_SEVERITY_RANK[ch] > PIN_SEVERITY_RANK[pinHealth]) pinHealth = ch;
+                  if (threatDevices.has(cid)) clusterHasThreat = true;
+                }
+              }
               return (
                 <DevicePin
                   key={d.id}
                   spec={d}
                   position={position}
                   dynamicPosRef={d.kind === "vacuum" ? vacuumPosRef : undefined}
+                  health={pinHealth}
                   active={isActive(d, st)}
                   online={st?.online !== false}
-                  threat={threatDevices.has(d.id)}
+                  threat={clusterHasThreat}
                   selected={isSel}
                   dimmed={pinDimmed}
                   blockedHighlight={blockedHit}
+                  showZonePip={mode === "network"}
                   visible={visible}
-                  summaryText={visible ? summary(d, st) : ""}
+                  clusteredHidden={clusteredHidden}
+                  clusterIds={clusterIds}
+                  nudgeX={pinNudge?.dx ?? 0}
+                  nudgeY={pinNudge?.dy ?? 0}
+                  wrapRef={wrapRef}
                   onSelect={stableOnSelect}
+                  onHover={stableOnPinHover}
+                  onLeave={stableOnPinLeave}
+                  onCardClose={stableOnCardClose}
                 />
               );
             })}
@@ -792,12 +1717,14 @@ function FloorModel({
   overlay,
   selected,
   onSelect,
+  onCardClose,
   blink,
   labels,
   dimmed,
   mode,
   toneRef,
   roomZones,
+  roomLayouts,
   zoneFilter,
   shadowDirtyRef,
   vacuumPosRef,
@@ -809,12 +1736,14 @@ function FloorModel({
   overlay: Overlay;
   selected: Selection | null;
   onSelect: (s: Selection | null) => void;
+  onCardClose: () => void;
   blink: boolean;
   labels: boolean;
   dimmed: boolean;
   mode: WorkMode;
   toneRef: { current: { net: number; lab: number } };
   roomZones: Record<string, ZoneId>;
+  roomLayouts: Record<string, RoomLabelLayout>;
   zoneFilter: ZoneFilter;
   shadowDirtyRef: { current: boolean };
   vacuumPosRef: { current: V3 };
@@ -873,6 +1802,7 @@ function FloorModel({
           floor={floor}
           selected={selected?.type === "room" && selected.id === r.id}
           onSelect={onSelect}
+          onCardClose={onCardClose}
           dimmed={dimmed}
           mode={mode}
           zone={roomZones[r.id]}
@@ -926,17 +1856,23 @@ function FloorModel({
       )}
       {rooms.map((r) => {
         const live = snapshot?.rooms[r.id];
+        const layout = roomLayouts[r.id];
+        const val = roomLabelValue(overlay, mode, live);
         return (
           <RoomTag
             key={r.id}
             room={r}
-            tempText={live ? `${live.temperature.toFixed(1)}°` : ""}
+            valueText={val.text}
+            valueKind={val.kind}
             status={live?.status ?? "ok"}
             heating={Boolean(live?.heating)}
             people={Math.min(live?.people ?? 0, 4)}
             selected={selected?.type === "room" && selected.id === r.id}
-            visible={labels}
+            visible={labels && !layout?.hidden}
+            nudgeX={layout?.dx ?? 0}
+            nudgeY={layout?.dy ?? 0}
             onSelect={onSelect}
+            onCardClose={onCardClose}
           />
         );
       })}
@@ -951,6 +1887,7 @@ function RoomFloor({
   floor,
   selected,
   onSelect,
+  onCardClose,
   dimmed,
   mode,
   zone,
@@ -962,6 +1899,7 @@ function RoomFloor({
   floor: number;
   selected: boolean;
   onSelect: (s: Selection | null) => void;
+  onCardClose: () => void;
   dimmed: boolean;
   mode: WorkMode;
   zone?: ZoneId;
@@ -1078,6 +2016,7 @@ function RoomFloor({
   });
   const click = (e: ThreeEvent<MouseEvent>) => {
     e.stopPropagation();
+    onCardClose();
     onSelect({ type: "room", id: room.id });
   };
   return (
@@ -1342,48 +2281,74 @@ function MovingCar({
 
 interface RoomTagProps {
   room: RoomSpec;
-  tempText: string;
+  valueText: string;
+  valueKind: Overlay;
   status: "ok" | "warning" | "alert";
   heating: boolean;
   people: number;
   selected: boolean;
   visible: boolean;
+  nudgeX: number;
+  nudgeY: number;
   onSelect: (s: Selection) => void;
+  onCardClose: () => void;
 }
 
 const RoomTag = memo(function RoomTag({
   room,
-  tempText,
+  valueText,
+  valueKind,
   status,
   heating,
   people,
   selected,
   visible,
+  nudgeX,
+  nudgeY,
   onSelect,
+  onCardClose,
 }: RoomTagProps) {
+  const shiftStyle = nudgeX !== 0 || nudgeY !== 0
+    ? { transform: `translate(${nudgeX}px, ${nudgeY}px)` }
+    : undefined;
+
   return (
     <group visible={visible}>
       <Html
         position={[room.x + room.w / 2, WALL_HEIGHT + 0.45, room.y + room.h / 2]}
         center
-        distanceFactor={16}
         zIndexRange={[10, 0]}
         style={visible ? undefined : HIDDEN_HTML_STYLE}
       >
         {visible ? (
-          <button
-            className={`room-tag ${status} ${selected ? "selected" : ""}`}
-            onClick={(e) => { e.stopPropagation(); onSelect({ type: "room", id: room.id }); }}
-          >
-            <span className="name">{room.name}</span>
-            {tempText && (
-              <span className="vals">
-                <b>{tempText}</b>
-                {heating && <span title="radiator on">♨</span>}
-                {people > 0 && <span title="people">{"👤".repeat(people)}</span>}
+          <div className="room-tag-anchor" style={shiftStyle}>
+            <button
+              type="button"
+              className={`room-tag ${status} ${selected ? "selected" : ""} ${valueKind !== "model" ? "overlay-val" : ""}`}
+              aria-label={`${room.name}${valueText ? `, ${valueText}` : ""}${heating ? ", heating on" : ""}${people > 0 ? `, ${people} ${people === 1 ? "person" : "people"}` : ""}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                onCardClose();
+                onSelect({ type: "room", id: room.id });
+              }}
+            >
+              <span className="room-tag-top">
+                <span className={`room-tag-dot ${status}`} aria-hidden="true" />
+                <span className="name">{room.name}</span>
               </span>
-            )}
-          </button>
+              {valueText && (
+                <span className="vals">
+                  <b>{valueText}</b>
+                  {heating && <span className="room-tag-ico heat" title="Radiator heating" aria-hidden="true">♨</span>}
+                  {people > 0 && (
+                    <span className="room-tag-ico ppl" title={`${people} ${people === 1 ? "person" : "people"} present`} aria-hidden="true">
+                      👤{people > 1 ? <small>{people}</small> : null}
+                    </span>
+                  )}
+                </span>
+              )}
+            </button>
+          </div>
         ) : null}
       </Html>
     </group>
@@ -1395,12 +2360,15 @@ const RoomTag = memo(function RoomTag({
   prev.room.y === next.room.y &&
   prev.room.w === next.room.w &&
   prev.room.h === next.room.h &&
-  prev.tempText === next.tempText &&
+  prev.valueText === next.valueText &&
+  prev.valueKind === next.valueKind &&
   prev.status === next.status &&
   prev.heating === next.heating &&
   prev.people === next.people &&
   prev.selected === next.selected &&
-  prev.visible === next.visible
+  prev.visible === next.visible &&
+  prev.nudgeX === next.nudgeX &&
+  prev.nudgeY === next.nudgeY
 );
 
 /** An expanding red ring under a device the intrusion detector has flagged. */
@@ -1447,36 +2415,76 @@ interface DevicePinProps {
   spec: DeviceSpec;
   position: V3;
   dynamicPosRef?: { current: V3 };
+  health: PinHealthState;
   active: boolean;
   online: boolean;
   threat: boolean;
   selected: boolean;
   dimmed: boolean;
   blockedHighlight: boolean;
+  showZonePip: boolean;
   visible: boolean;
-  summaryText: string;
+  clusteredHidden: boolean;
+  clusterIds?: string[];
+  nudgeX: number;
+  nudgeY: number;
+  wrapRef: { current: HTMLDivElement | null };
   onSelect: (s: Selection) => void;
+  onHover: (anchor: PinCardAnchor) => void;
+  onLeave: () => void;
+  onCardClose: () => void;
 }
 
 const DevicePin = memo(function DevicePin({
   spec,
   position,
   dynamicPosRef,
+  health,
   active,
   online,
   threat,
   selected,
   dimmed,
   blockedHighlight,
+  showZonePip,
   visible,
-  summaryText,
+  clusteredHidden,
+  clusterIds,
+  nudgeX,
+  nudgeY,
+  wrapRef,
   onSelect,
+  onHover,
+  onLeave,
+  onCardClose,
 }: DevicePinProps) {
   const groupRef = useRef<THREE.Group>(null);
   const isDim = visible && dimmed;
-  const alertColor = threat || blockedHighlight ? "#ef4444" : ZONE_COLOR[spec.zone];
-  const emissiveIntensity = isDim ? 0.2 : threat ? 3 : blockedHighlight ? 2.6 : active ? 2.2 : 0.6;
+  const htmlVisible = visible && !clusteredHidden;
+  const clusterCount = clusterIds && clusterIds.length > 1 ? clusterIds.length : 1;
+  const isCluster = clusterCount > 1;
+  const ringColor = PIN_STATE_COLOR[health];
+  const sphereColor = health === "attack" || health === "alert" || blockedHighlight ? "#ef4444" : showZonePip ? ZONE_COLOR[spec.zone] : ringColor;
+  const emissiveIntensity = isDim ? 0.2 : threat ? 3 : blockedHighlight ? 2.6 : active ? 2.2 : 0.7;
   const radius = selected ? 0.13 : blockedHighlight ? 0.115 : 0.09;
+  const nudgeDist = Math.hypot(nudgeX, nudgeY);
+  const nudgeAngle = nudgeDist >= 18 ? Math.atan2(nudgeY, nudgeX) * (180 / Math.PI) : 0;
+  const shiftStyle = nudgeX !== 0 || nudgeY !== 0
+    ? { transform: `translate(${nudgeX}px, ${nudgeY}px)` }
+    : undefined;
+
+  const anchorFromElement = (el: HTMLElement, pinned: boolean): PinCardAnchor => {
+    const r = el.getBoundingClientRect();
+    const wrap = wrapRef.current?.getBoundingClientRect();
+    const ox = wrap ? wrap.left : 0;
+    const oy = wrap ? wrap.top : 0;
+    return {
+      x: r.left - ox + r.width / 2,
+      y: r.top - oy + r.height / 2,
+      pinned,
+      deviceIds: isCluster && clusterIds ? clusterIds : [spec.id],
+    };
+  };
 
   return (
     <group ref={groupRef} position={dynamicPosRef ? undefined : position} visible={visible} userData={{ dynamic: true }}>
@@ -1484,8 +2492,8 @@ const DevicePin = memo(function DevicePin({
       <mesh geometry={PIN_SPHERE_GEO} scale={radius} userData={{ dynamic: true }}>
         <meshStandardMaterial
           key={isDim ? "dim" : "lit"}
-          color={alertColor}
-          emissive={alertColor}
+          color={sphereColor}
+          emissive={sphereColor}
           emissiveIntensity={emissiveIntensity}
           transparent={isDim}
           opacity={isDim ? 0.3 : 1}
@@ -1495,19 +2503,55 @@ const DevicePin = memo(function DevicePin({
       <Html
         position={[0, 0.42, 0]}
         center
-        distanceFactor={13}
         zIndexRange={[20, 11]}
-        style={visible ? undefined : HIDDEN_HTML_STYLE}
+        style={htmlVisible ? undefined : HIDDEN_HTML_STYLE}
       >
-        {visible ? (
-          <button
-            className={`pin ${active ? "active" : ""} ${selected ? "selected" : ""} ${!online ? "offline" : ""} ${threat ? "threat" : ""} ${dimmed ? "dimmed" : ""} ${blockedHighlight ? "blocked-hit" : ""}`}
-            style={{ borderColor: blockedHighlight ? "#ef4444" : ZONE_COLOR[spec.zone] }}
-            title={`${spec.name}: ${summaryText}`}
-            onClick={(e) => { e.stopPropagation(); onSelect({ type: "device", id: spec.id }); }}
-          >
-            {ICONS[spec.kind] ?? "•"}
-          </button>
+        {htmlVisible ? (
+          <div className="pin-anchor">
+            {nudgeDist >= 18 && (
+              <>
+                <span className="pin-leader-dot" style={{ background: ringColor }} aria-hidden="true" />
+                <span
+                  className="pin-leader-line"
+                  style={{
+                    width: `${Math.max(0, nudgeDist - 14)}px`,
+                    transform: `rotate(${nudgeAngle}deg)`,
+                    background: `linear-gradient(90deg, rgba(226, 232, 240, 0.42), ${ringColor})`,
+                  }}
+                  aria-hidden="true"
+                />
+              </>
+            )}
+            <div className="pin-shift" style={shiftStyle}>
+              <button
+                type="button"
+                className={`pin state-${health} ${selected ? "selected" : ""} ${!online && !isCluster ? "offline" : ""} ${dimmed ? "dimmed" : ""} ${blockedHighlight ? "blocked-hit" : ""} ${isCluster ? "is-cluster" : ""}`}
+                style={{ borderColor: ringColor }}
+                aria-label={isCluster ? `${clusterCount} devices grouped near ${spec.name}. Activate to pick one.` : `${spec.name}. Click for details.`}
+                onMouseEnter={(e) => onHover(anchorFromElement(e.currentTarget, false))}
+                onMouseLeave={onLeave}
+                onFocus={(e) => onHover(anchorFromElement(e.currentTarget, false))}
+                onBlur={onLeave}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (isCluster) {
+                    onHover(anchorFromElement(e.currentTarget, true));
+                  } else {
+                    onCardClose();
+                    onSelect({ type: "device", id: spec.id });
+                  }
+                }}
+              >
+                <span className="pin-glyph">
+                  <DeviceIcon kind={spec.kind} size={15} />
+                </span>
+                {isCluster && <span className="pin-cluster-badge" aria-hidden="true">{clusterCount}</span>}
+                {showZonePip && !isCluster && (
+                  <span className="pin-zone-pip" style={{ background: ZONE_COLOR[spec.zone] }} aria-hidden="true" />
+                )}
+              </button>
+            </div>
+          </div>
         ) : null}
       </Html>
     </group>
@@ -1521,12 +2565,17 @@ const DevicePin = memo(function DevicePin({
   prev.position[1] === next.position[1] &&
   prev.position[2] === next.position[2] &&
   prev.dynamicPosRef === next.dynamicPosRef &&
+  prev.health === next.health &&
   prev.active === next.active &&
   prev.online === next.online &&
   prev.threat === next.threat &&
   prev.selected === next.selected &&
   prev.dimmed === next.dimmed &&
   prev.blockedHighlight === next.blockedHighlight &&
+  prev.showZonePip === next.showZonePip &&
   prev.visible === next.visible &&
-  prev.summaryText === next.summaryText
+  prev.clusteredHidden === next.clusteredHidden &&
+  prev.nudgeX === next.nudgeX &&
+  prev.nudgeY === next.nudgeY &&
+  (prev.clusterIds?.join(",") ?? "") === (next.clusterIds?.join(",") ?? "")
 );

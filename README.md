@@ -105,6 +105,18 @@ panels around it. Three work modes keep it uncluttered:
 - **Scenario Lab:** break the house (open a window, air-lock a radiator) or attack it (six scenarios),
   then watch the twin work it out.
 
+Built to be picked up without a manual:
+
+- **First visit:** a short welcome card explains the three modes, and a five-step tour points at the real
+  controls. The **?** button in the top bar brings both back.
+- **Plain words first:** every panel opens with one status line ("All good — 20.2 °C, heating to 21 °C",
+  "Port scan from a device — the firewall blocked 40 connections"), three key numbers, and the details in
+  sections that fold away. Every toolbar control has a tooltip in plain language.
+- **Readable pins:** device pins carry an icon and a state ring; hovering one shows what the device is
+  doing. Pins that would overlap group into one numbered pin, and pins step aside from room labels.
+- **Keyboard:** `1` `2` `3` switch modes, `G` `U` `B` pick a floor, `Space` pauses the simulation,
+  `Esc` closes a panel, `?` opens the guide.
+
 ## What it does
 
 ### Building physics and the thermal twin

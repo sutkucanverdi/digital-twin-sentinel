@@ -20,10 +20,14 @@ const RESIDUAL_GRADIENT = `linear-gradient(90deg, ${[-1000, -500, -1, 1, 500, 10
 export function Legend({ mode, overlay }: { mode: WorkMode; overlay: Overlay }) {
   if (mode === "network") {
     return (
-      <div className="hud-legend glass" aria-label="Network legend">
+      <div
+        className="hud-legend glass"
+        aria-label="Network zones legend"
+        title="Colour code for live network traffic by isolated zone (VLAN)"
+      >
         <div className="legend-title">
           <span>Network zones</span>
-          <span className="muted">VLAN flow colours</span>
+          <span className="muted">traffic colours</span>
         </div>
         <div className="legend-swatches">
           {ZONES.map((z) => (
@@ -47,10 +51,10 @@ export function Legend({ mode, overlay }: { mode: WorkMode; overlay: Overlay }) 
 
   if (overlay === "temperature") {
     return (
-      <div className="hud-legend glass" aria-label="Temperature legend">
+      <div className="hud-legend glass" aria-label="Temperature scale legend">
         <div className="legend-title">
           <span>Temperature</span>
-          <span className="muted">21°C comfort</span>
+          <span className="muted">°C · 21°C comfort</span>
         </div>
         <div className="legend-bar" style={{ background: TEMP_GRADIENT }} />
         <div className="legend-ticks">
@@ -64,7 +68,7 @@ export function Legend({ mode, overlay }: { mode: WorkMode; overlay: Overlay }) 
 
   if (overlay === "humidity") {
     return (
-      <div className="hud-legend glass" aria-label="Humidity legend">
+      <div className="hud-legend glass" aria-label="Humidity scale legend">
         <div className="legend-title">
           <span>Humidity</span>
           <span className="muted">relative %</span>
@@ -81,7 +85,7 @@ export function Legend({ mode, overlay }: { mode: WorkMode; overlay: Overlay }) 
 
   if (overlay === "power") {
     return (
-      <div className="hud-legend glass" aria-label="Power legend">
+      <div className="hud-legend glass" aria-label="Electrical power scale legend">
         <div className="legend-title">
           <span>Power</span>
           <span className="muted">electrical load</span>
@@ -89,7 +93,7 @@ export function Legend({ mode, overlay }: { mode: WorkMode; overlay: Overlay }) 
         <div className="legend-bar" style={{ background: POWER_GRADIENT }} />
         <div className="legend-ticks">
           <span>0 W</span>
-          <span>1.2 kW</span>
+          <span>1.25 kW</span>
           <span>2.5 kW</span>
         </div>
       </div>
@@ -98,16 +102,24 @@ export function Legend({ mode, overlay }: { mode: WorkMode; overlay: Overlay }) 
 
   if (overlay === "residual") {
     return (
-      <div className="hud-legend glass" aria-label="Heat loss legend">
+      <div
+        className="hud-legend glass"
+        aria-label="Heat loss scale legend"
+        title="Heat the thermal twin cannot explain — negative values indicate cooling or heat loss (such as an open window)"
+      >
         <div className="legend-title">
           <span>Heat loss</span>
-          <span className="muted">unexplained heat</span>
+          <span className="muted">unexplained (kW)</span>
         </div>
         <div className="legend-bar" style={{ background: RESIDUAL_GRADIENT }} />
         <div className="legend-ticks">
-          <span>−1 kW</span>
-          <span>0</span>
-          <span>+1 kW</span>
+          <span>−1.0 kW</span>
+          <span>0 kW</span>
+          <span>+1.0 kW</span>
+        </div>
+        <div className="legend-subticks">
+          <span>Loss / draught</span>
+          <span>Extra heat</span>
         </div>
       </div>
     );

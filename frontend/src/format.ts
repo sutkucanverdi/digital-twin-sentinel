@@ -7,9 +7,32 @@ export const fmtDay = (ts: number) => dayFmt.format(ts * 1000);
 
 export const fmtPower = (w: number) => (Math.abs(w) >= 1000 ? `${(w / 1000).toFixed(1)} kW` : `${Math.round(w)} W`);
 
+export const fmtSignedPower = (w: number) => {
+  const rounded = Math.round(w);
+  if (rounded === 0) return "0 W";
+  const sign = rounded > 0 ? "+" : "−";
+  const abs = Math.abs(w);
+  return abs >= 1000 ? `${sign}${(abs / 1000).toFixed(1)} kW` : `${sign}${Math.round(abs)} W`;
+};
+
 export const fmtDuration = (seconds: number) => {
-  const m = Math.round(seconds / 60);
+  const m = Math.round(Math.max(0, seconds) / 60);
   return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${m % 60} min`;
+};
+
+/** Format a simulated timestamp as "10:42 (8 min ago)" when `now` is known. */
+export function fmtTimeAgo(ts: number, now?: number | null): string {
+  const clock = fmtTime(ts);
+  if (now == null) return clock;
+  const diff = Math.max(0, Math.round(now - ts));
+  if (diff < 60) return `${clock} (just now)`;
+  return `${clock} (${fmtDuration(diff)} ago)`;
+}
+
+/** Format a network bitrate with units. */
+export const fmtRate = (kbps: number | undefined | null) => {
+  if (kbps == null || kbps <= 0) return "0 kbit/s";
+  return kbps >= 1000 ? `${(kbps / 1000).toFixed(1)} Mbit/s` : `${kbps >= 10 ? Math.round(kbps) : kbps.toFixed(1)} kbit/s`;
 };
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));

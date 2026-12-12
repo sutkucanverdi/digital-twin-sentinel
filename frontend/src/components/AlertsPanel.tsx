@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef } from "react";
 import { ICONS } from "../devices";
 import { fmtDuration, fmtPower, fmtTime } from "../format";
 import type { Alert, House, Selection } from "../types";
@@ -15,14 +15,35 @@ function alertIcon(a: Alert, house: House): string {
   return "";
 }
 
-export function AlertsPanel({ alerts, threats = [], house, now, onSelect }: {
+export function AlertsPanel({
+  alerts,
+  threats = [],
+  house,
+  now,
+  open,
+  onOpenChange,
+  onSelect,
+}: {
   alerts: Alert[];
   threats?: Alert[];
   house: House;
   now: number | null;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
   onSelect: (s: Selection) => void;
 }) {
-  const [open, setOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+        onOpenChange(false);
+      }
+    };
+    window.addEventListener("mousedown", onMouseDown);
+    return () => window.removeEventListener("mousedown", onMouseDown);
+  }, [open, onOpenChange]);
 
   const names: Record<string, string> = {
     outdoor: "Outdoors",
@@ -64,7 +85,7 @@ export function AlertsPanel({ alerts, threats = [], house, now, onSelect }: {
   };
 
   return (
-    <div className="status-widget">
+    <div className="status-widget" ref={wrapRef}>
       {open && (
         <section className="status-popover glass" aria-label="Twin alerts list">
           <div className="status-popover-head">
@@ -108,9 +129,11 @@ export function AlertsPanel({ alerts, threats = [], house, now, onSelect }: {
       <button
         type="button"
         className={`status-badge glass ${badgeTone} ${totalActive > 0 ? "pulsing" : ""}`}
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => onOpenChange(!open)}
         aria-expanded={open}
-        title="Click to show or hide alert details"
+        aria-label={`System status: ${badgeText}. Click to ${open ? "hide" : "show"} alert details.`}
+        title="Click to show or hide active alerts and security threats"
+        data-tour="status-badge"
       >
         {totalActive > 0 && <span className="status-dot" aria-hidden="true" />}
         <span>{badgeText}</span>

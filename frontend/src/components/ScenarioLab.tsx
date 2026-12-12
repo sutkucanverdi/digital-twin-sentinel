@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { clearFaults, injectFault, setAttack } from "../api";
 import type { FaultKind, House, Selection } from "../types";
+import { CollapsibleSection, SummaryBanner, usePanelSections } from "./Collapsible";
 
 const FAULT_LABEL: Record<string, string> = {
   window_open: "Window left open",
@@ -43,15 +44,28 @@ export function ScenarioLab({ house, selected, faults, onStarted }: {
   const [room, setRoom] = useState(selected);
   useEffect(() => setRoom(selected), [selected]);
   const [reveal, setReveal] = useState(false);
+  const [feedback, setFeedback] = useState<string | null>(null);
+
+  const [sections, toggleSection] = usePanelSections("lab", {
+    faults: true,
+    attacks: true,
+  });
+
+  useEffect(() => {
+    if (!feedback) return;
+    const t = window.setTimeout(() => setFeedback(null), 3200);
+    return () => window.clearTimeout(t);
+  }, [feedback]);
 
   const names = Object.fromEntries(house.rooms.map((r) => [r.id, r.name]));
   const attacks = new Set(faults.network ?? []);
   const roomFaults = Object.entries(faults).filter(([rid]) => rid !== "network");
   const hidden = roomFaults.reduce((n, [, k]) => n + k.length, 0);
-  const anyActive = hidden > 0 || attacks.size > 0;
+  const totalActive = hidden + attacks.size;
 
   const startFault = async (kind: FaultKind) => {
     await injectFault(room, kind);
+    setFeedback(`Injected “${FAULT_LABEL[kind] ?? kind}” in ${names[room] ?? room}`);
     onStarted?.({ type: "room", id: room });
   };
 
@@ -63,33 +77,55 @@ export function ScenarioLab({ house, selected, faults, onStarted }: {
     }
   };
 
-  return (
-    <section className="card lab">
-      <div className="card-head">
-        <div>
-          <h2>Scenario Lab</h2>
-          <p className="muted small">Inject faults or attacks and watch the digital twin respond in real time.</p>
-        </div>
-        <button type="button" className="ghost small" disabled={!anyActive} onClick={() => clearFaults()}>
-          Reset all
-        </button>
-      </div>
+  const summaryText = totalActive === 0
+    ? "Ready — no physical faults or cyber attacks active"
+    : `${totalActive} active ${totalActive === 1 ? "scenario" : "scenarios"} — ${hidden} physical ${hidden === 1 ? "fault" : "faults"} · ${attacks.size} cyber ${attacks.size === 1 ? "attack" : "attacks"}`;
 
-      <div className="lab-section">
-        <h3>Physical faults</h3>
-        <p className="muted small">
+  return (
+    <div className="panel-stack lab">
+      <SummaryBanner
+        tone={attacks.size > 0 ? "alert" : hidden > 0 ? "warning" : "ok"}
+        icon={attacks.size > 0 ? "🛡" : hidden > 0 ? "🧪" : "✓"}
+        text={summaryText}
+        subtext="Inject a fault or attack below and watch the digital twin detect and defend in real time."
+      />
+
+      {totalActive > 0 && (
+        <div className="action-bar">
+          <button type="button" className="danger action-main" onClick={() => clearFaults()}>
+            Reset all scenarios ({totalActive})
+          </button>
+        </div>
+      )}
+
+      <CollapsibleSection
+        title="Physical faults"
+        open={sections.faults}
+        onToggle={() => toggleSection("faults")}
+        badge={hidden > 0 ? `${hidden} active` : "2 tests"}
+        badgeTone={hidden > 0 ? "warning" : "neutral"}
+      >
+        <p className="panel-note">
           Break something in the house. The twin is not told — it must diagnose the fault from sensor readings and its thermal model.
         </p>
         <div className="lab-row">
           <select value={room} onChange={(e) => setRoom(e.target.value)} aria-label="Target room">
             {house.rooms.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
           </select>
-          <button type="button" onClick={() => startFault("window_open")}>🪟 Open window</button>
-          <button type="button" onClick={() => startFault("radiator_air")}>🫧 Air in radiator</button>
         </div>
+        <div className="action-bar">
+          <button type="button" className="primary action-main" onClick={() => startFault("window_open")}>
+            🪟 Open window
+          </button>
+          <button type="button" className="action-secondary" onClick={() => startFault("radiator_air")}>
+            🫧 Air in radiator
+          </button>
+        </div>
+        {feedback && <div className="action-feedback" role="status">✓ {feedback}</div>}
         <div className="lab-truth">
           <label>
-            <input type="checkbox" checked={reveal} onChange={(e) => setReveal(e.target.checked)} /> Reveal ground truth
+            <input type="checkbox" checked={reveal} onChange={(e) => setReveal(e.target.checked)} />
+            <span>Reveal ground truth</span>
           </label>
           {reveal && (
             hidden === 0
@@ -102,14 +138,21 @@ export function ScenarioLab({ house, selected, faults, onStarted }: {
                 </ul>
               )
           )}
-          {!reveal && hidden > 0 && <span className="muted">{hidden} active physical fault{hidden === 1 ? "" : "s"}</span>}
+          {!reveal && hidden > 0 && (
+            <span className="muted">{hidden} active physical fault{hidden === 1 ? "" : "s"} hidden</span>
+          )}
         </div>
-      </div>
+      </CollapsibleSection>
 
-      <div className="lab-section">
-        <h3>Cyber attacks</h3>
-        <p className="muted small">
-          Play the attacker. The house produces realistic traffic and commands while the firewall, broker ACL, signatures and IDS defend it.
+      <CollapsibleSection
+        title="Cyber attacks"
+        open={sections.attacks}
+        onToggle={() => toggleSection("attacks")}
+        badge={attacks.size > 0 ? `${attacks.size} running` : `${Object.keys(house.attacks).length} attacks`}
+        badgeTone={attacks.size > 0 ? "alert" : "neutral"}
+      >
+        <p className="panel-note">
+          Play the attacker. The house produces realistic traffic and commands while the firewall, broker ACL, signatures, and IDS defend it.
         </p>
         <div className="attack-list">
           {Object.entries(house.attacks).map(([kind, a]) => {
@@ -139,7 +182,7 @@ export function ScenarioLab({ house, selected, faults, onStarted }: {
             );
           })}
         </div>
-      </div>
-    </section>
+      </CollapsibleSection>
+    </div>
   );
 }
