@@ -1,5 +1,37 @@
 # Digital Twin Sentinel
 
+**A security-first, cyber-physical digital twin of a smart home, with a live 3D interface.**
+A simulated house (physics, 49 devices, a segmented network) talks to a twin over TLS MQTT; the twin
+mirrors it, finds hidden faults, checks every connection, catches attacks, and shows it all in a 3D model
+you can click through. Everything runs locally, with no hardware and no cloud services.
+
+![Smart Home mode: the duplex as a live 3D model](docs/screenshots/smart-home.jpg)
+
+| Network & Security | Scenario Lab |
+|---|---|
+| ![Every connection flows through the firewall shield; a compromised TV's port scan in red](docs/screenshots/network-security.jpg) | ![An attack in progress with the triggered / defence / detected story strip](docs/screenshots/scenario-lab.jpg) |
+
+![A room's live panel: sensor vs. twin estimate, TRV, forecast and the unexplained heat flow](docs/screenshots/room-panel.jpg)
+
+**Highlights**
+
+- **Cyber-physical twin:** RC thermal model + Luenberger observers detect and *diagnose* open windows and
+  air-locked radiators in every room (13–30 min), with zero false alarms over 48 h × 3 seeds.
+- **Secured like a real house:** TLS 1.3-only MQTT, 29 per-device broker accounts with least-privilege
+  ACLs, HMAC-signed commands with replay protection for the lock and garage door, encrypted camera
+  recordings at rest (AES-256-GCM envelope encryption), and a MUD-style intrusion detector.
+- **Attack lab:** six scenarios (port scan, camera phoning home, data exfiltration, rogue device, lateral
+  movement, replayed unlock); all detected in the first simulated minute, the door never opens.
+- **3D interface:** React Three Fiber model of the duplex with three work modes, live data flows through a
+  firewall shield, animated devices, and a step-by-step attack story; tuned to draw a frame in 6–7 ms on an
+  integrated laptop GPU.
+- **Tested:** 60 backend tests, including runs against the real TLS broker.
+
+**Stack:** Python 3.13 · FastAPI · WebSocket · paho-mqtt · Mosquitto (TLS) · cryptography · pure-Python
+physics · React 19 · TypeScript · Vite · three.js · React Three Fiber · drei · Docker Compose.
+
+## The house
+
 A live digital twin of a **detached duplex with a garage**: 3 bedrooms (the master with an ensuite), a
 study that doubles as the gaming room, a gym, a garden and a roof terrace over the garage. The garage holds
 the house's **server corner**: the home hub (MQTT broker + twin), an encrypted NAS for the camera recordings
@@ -50,8 +82,17 @@ No hardware needed: everything runs on a laptop.
 
 ## The interface
 
-The whole UI is the house: a React Three Fiber model of the duplex with glass exterior walls, furniture,
-garden and roof terrace, and floating glass panels around it.
+The whole UI is the house: a React Three Fiber model of the duplex with glass exterior walls, low-poly
+furniture, a garden and roof terrace, real floor materials and image-based light, and floating glass
+panels around it. Three work modes keep it uncluttered:
+
+- **Smart Home:** the physical house. Room states, overlays, people, lights, the car, the coffee
+  machine steaming, the robot vacuum cleaning, the EV charging.
+- **Network & Security:** a darker blueprint view. Every connection is a curved arc from the device
+  through the firewall shield over the router; filter by zone, by device or "blocked only"; open the policy,
+  the intrusion detector's findings and the ACL explorer.
+- **Scenario Lab:** inject a fault or start an attack. A three-step story strip follows it: *triggered →
+  defence → twin detects*, with the time it took, and the camera flies to the device involved.
 
 - **Ground floor, upper floor, or both** (exploded view). Click a room or a device: the camera flies to it
   and a panel opens with its live data, charts, forecast and controls.
@@ -143,6 +184,11 @@ device offline.
 - **Intrusion detection** (`app.ids`). Each device kind has a behaviour profile in the spirit of MUD
   (RFC 8520): which destinations and ports it needs and how much it may upload. Every connection the router
   logs is checked against it. Findings become alerts that clear once the device is quiet again.
+- **Encrypted recordings at rest** (`app.recordings`). Every camera clip is sealed on the NAS with
+  AES-256-GCM under its own random data key; the data key is wrapped with the NAS master key (envelope
+  encryption), and the camera and time are bound to the clip as associated data. Tampering, relabelling a
+  clip or the wrong master key all fail the tag check. The twin raises an alert if anything is ever stored
+  in plain text.
 - **Secrets stay local.** Everything is generated into `./secrets` (git-ignored) and kept across restarts.
 
 ### Attack scenarios
@@ -283,7 +329,8 @@ backend/app/
   devices.py   the device catalogue and how each device behaves (power, state, traffic)
   network.py   zones, firewall policy, security controls
   security.py  MQTT accounts, topic ACL, signed commands
-  security_setup.py  creates the CA, broker certificate, passwords, signing keys, ACL
+  security_setup.py  creates the CA, broker certificate, passwords, signing keys, NAS key, ACL
+  recordings.py  encrypted camera recordings at rest (envelope encryption)
   ids.py       intrusion detection: per-device behaviour profiles
   thermal.py   shared physics: RC heat balance, slabs/roof/ground, radiators, TRVs, boiler
   weather.py   outdoor temperature / sun / humidity (baseline = the twin's "forecast")
@@ -293,10 +340,12 @@ backend/app/
   twin.py      the digital twin: observer, detection + diagnosis, device registry, network view, IDS, forecast
   main.py      twin service: FastAPI REST API + WebSocket stream
 frontend/src/
-  three/       House3D (scene, camera, floors, rooms, pins), Furniture, Flows (animated traffic),
-               geometry (walls, doors, windows), placement
-  components/  RoomPanel, DevicePanel, DevicesView, NetworkView (+ intrusion detection, ACL explorer),
-               Charts, AlertsPanel, ScenarioLab (faults + attacks), Header
+  three/       House3D (scene, camera, floors, rooms, pins, mode tones), Furniture + models (GLB),
+               Flows (curved traffic arcs), Firewall (shield), materials (PBR floors), mergeStatic
+               (static geometry batching), geometry, placement, PerfProbe (frame-cost probe)
+  components/  Header (modes), StoryBar, Legend, RoomPanel, DevicePanel, DevicesView, NetworkView
+               (+ intrusion detection, ACL explorer), Charts, AlertsPanel, ScenarioLab
+frontend/public/  CC0 models, textures and HDRI (sources in ASSETS.md)
   useTwin.ts   WebSocket state hook
 ```
 
@@ -317,12 +366,40 @@ frontend/src/
 | POST | `/api/sim/speed` | 0 (pause), 1, 10, 60, 300, 900 × real time |
 | WS | `/ws` | init + live updates every 0.5 s |
 
+## Performance
+
+The 3D view is built to stay smooth on ordinary laptops. Static furniture, walls and garden are merged by
+material at load, shadows are re-rendered only when something that casts one moves, room lights are faked
+with additive light pools instead of real point lights, labels are memoised, and the pixel ratio adapts to
+the GPU. Frame cost measured on an integrated Intel UHD GPU at 1600×1000:
+
+| | Before | After |
+|---|---|---|
+| Draw calls | 472 | ~130 |
+| Smart Home | 11.1 ms | ~6.3 ms |
+| Network & Security | 14.0 ms | ~7.0 ms |
+
+"Before" is the box-furniture model without textures; "after" already includes the textured floors, the
+image-based light, the 3D models and the device animations.
+
+Add `?fps` to the URL for a live frame-rate meter; in development, `await window.__twinPerf(40)` in the
+console returns the frame cost, draw calls and shadow casters.
+
 ## Roadmap
 
 1. ~~House, devices and network zones~~
 2. ~~The 3D house as the interface~~
 3. ~~Security: TLS, per-device accounts and ACLs, signed commands, attack simulation, intrusion detection~~
-4. **Visual polish:** real 3D furniture and textures, better lighting.
-5. **Encrypted recordings at rest** on the NAS.
-6. **Local AI in the garage:** an offline LLM on the AI server that answers questions about the house and
+4. ~~Three work modes, attack story, curved flows and firewall shield, 3D models, textures, image-based
+   light, live device animations~~
+5. ~~Encrypted recordings at rest on the NAS~~
+6. **Real homes:** a Home Assistant adapter, the house described in a config file, self-calibration of the
+   thermal model from the first weeks of data, and real router / DNS logs (OpenWrt, pfSense, Pi-hole) for
+   the intrusion detector.
+7. **Local AI in the garage:** an offline LLM on the AI server that answers questions about the house and
    proposes actions through the twin.
+
+## Credits
+
+3D models: [Kenney](https://kenney.nl) (Furniture Kit, Car Kit, Nature Kit). Textures and HDRI:
+[Poly Haven](https://polyhaven.com). All CC0; details in `frontend/public/ASSETS.md`.
