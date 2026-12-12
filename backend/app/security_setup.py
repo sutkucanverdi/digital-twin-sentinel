@@ -81,6 +81,12 @@ def main() -> None:
     if accounts_file.exists() and not args.force:
         data = json.loads(accounts_file.read_text(encoding="utf-8"))
         print(f"keeping existing secrets in {out}")
+        fresh = generate_secrets()
+        missing = [k for k in fresh if k not in data]  # e.g. a key added in a newer version
+        if missing:
+            data.update({k: fresh[k] for k in missing})
+            _write(accounts_file, json.dumps(data, indent=2))
+            print(f"added {', '.join(missing)}")
     else:
         data = generate_secrets()
         data["health"] = secrets.token_urlsafe(16)

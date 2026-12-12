@@ -12,6 +12,7 @@ the sensor data alone.
 """
 from __future__ import annotations
 
+import os
 import random
 from dataclasses import dataclass, field
 
@@ -19,7 +20,8 @@ from .bus import Bus
 from .devices import DEVICES, Context, DeviceSim, make_devices
 from .house import ROOMS, RoomSpec, scheduled_occupancy
 from .network import decide
-from .security import SIGNED_KINDS, CommandVerifier
+from .recordings import RecordingVault
+from .security import SIGNED_KINDS, CommandVerifier, load_secrets
 from .thermal import (
     BOILER_ELECTRIC_W,
     BOILER_EFFICIENCY,
@@ -111,6 +113,9 @@ class PhysicalHouse:
         self._captured: dict | None = None  # last signed lock command, for the replay scenario
         self.verifiers = {d.id: CommandVerifier(d.id) for d in DEVICES if d.kind in SIGNED_KINDS}
         self.devices = make_devices(self.rng)
+        self.vault = RecordingVault.from_hex(load_secrets().get("nas_master_key"))
+        self._recording_since: dict[str, float] = {}
+        self.devices["nas"].state.update(self.vault.summary())
         for d in self.devices.values():
             if d.spec.room:
                 self.rooms[d.spec.room].devices.append(d)
@@ -191,6 +196,7 @@ class PhysicalHouse:
                 key = (src, dst, port)
                 self._flows[key] = self._flows.get(key, 0) + nbytes
             self._flush_events(d)
+        self._seal_finished_clips()
         if self.attacks:
             self._attack_step(dt)
 
@@ -334,6 +340,20 @@ class PhysicalHouse:
         payload = {"ts": self.t, "power_w": round(d.power_w if power_w is None else power_w, 1)}
         payload.update({k: v for k, v in d.state.items() if not k.startswith("_")})
         self.bus.publish(f"devices/{d.spec.id}/state", payload)
+
+    def _seal_finished_clips(self) -> None:
+        """When a camera stops recording, the NAS stores the clip encrypted (see recordings.py)."""
+        for d in self.devices.values():
+            if d.spec.kind != "camera":
+                continue
+            cid = d.spec.id
+            if d.state.get("recording"):
+                self._recording_since.setdefault(cid, self.t)
+            elif cid in self._recording_since:
+                start = self._recording_since.pop(cid)
+                payload = f"{cid}|{start:.0f}|{self.t:.0f}|".encode() + os.urandom(256)  # stand-in for video
+                self.vault.store(cid, start, self.t, payload)
+                self.devices["nas"].state.update(self.vault.summary())
 
     def _flush_events(self, d: DeviceSim) -> None:
         for _, event in d.events:

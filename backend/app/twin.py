@@ -284,6 +284,10 @@ class DigitalTwin:
         elif spec.kind == "nas":
             self._device_alert(did, "nas_full", m["used_gb"] > 7000, ts, "NAS almost full",
                                f"{m['used_gb']:.0f} GB of 8000 GB used.")
+            plain = m.get("clips_plaintext", 0)
+            self._device_alert(did, "recordings_unencrypted", (not m.get("encrypted", True)) or plain > 0, ts,
+                               "Camera recordings stored unencrypted",
+                               f"{plain} clip(s) on the NAS are not encrypted at rest.")
 
     def _check_offline(self, ts: float) -> None:
         for did, m in self.devices.items():

@@ -109,8 +109,9 @@ SECURITY_CONTROLS = [
     {"id": "ids", "name": "Intrusion detection in the twin", "status": "active",
      "detail": "every connection is checked against the device's behaviour profile (MUD-style): "
                "scans, blocked attempts, unknown devices, unexpected destinations, upload volume."},
-    {"id": "recording_encryption", "name": "Encrypted recordings at rest", "status": "planned",
-     "detail": "camera clips encrypted on the NAS (not simulated yet)."},
+    {"id": "recording_encryption", "name": "Encrypted recordings at rest", "status": "active",
+     "detail": "every camera clip is sealed on the NAS with AES-256-GCM under its own data key, which is "
+               "wrapped by the NAS master key (envelope encryption); camera and time are bound to the clip."},
 ]
 
 

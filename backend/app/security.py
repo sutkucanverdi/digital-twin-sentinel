@@ -136,6 +136,7 @@ def generate_secrets() -> dict:
     return {
         "mqtt": {a: secrets.token_urlsafe(24) for a in ACCOUNTS},
         "command_keys": {d.id: secrets.token_hex(32) for d in DEVICES if d.kind in SIGNED_KINDS},
+        "nas_master_key": secrets.token_hex(32),
     }
 
 
