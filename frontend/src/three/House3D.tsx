@@ -1,6 +1,6 @@
-import { CameraControls, Html, PerformanceMonitor } from "@react-three/drei";
+import { CameraControls, Environment, Html, PerformanceMonitor } from "@react-three/drei";
 import { Canvas, useFrame, useThree, type ThreeEvent } from "@react-three/fiber";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { ICONS, isActive, summary, ZONE_COLOR } from "../devices";
 import { humidityColor, powerColor, residualColor, temperatureColor } from "../format";
@@ -8,6 +8,16 @@ import type { DeviceSpec, House, RoomLive, RoomSpec, Selection, Snapshot, WorkMo
 import { Flows } from "./Flows";
 import { Car, FurnitureFloor, Person, RackLeds } from "./Furniture";
 import { FLOOR_HEIGHT, WALL_HEIGHT, WALL_T, wallsForFloor, type WallSeg } from "./geometry";
+import {
+  CoffeeSteam,
+  EvCharger,
+  OpenWindowEffect,
+  RobotVacuum,
+  VibratingAppliance,
+  type AppliancePhase,
+  type CoffeePhase,
+} from "./LiveEffects";
+import { createTiledBoxGeometry, useApplyStaticPbr, usePbrTextureSet, type PbrTextureKind } from "./materials";
 import { useMergedStatic } from "./mergeStatic";
 import { PERF_ENABLED, PerfProbe } from "./PerfProbe";
 import { deviceFloor, devicePosition } from "./placement";
@@ -33,6 +43,31 @@ const MATERIAL: Record<string, string> = {
   living: "#efe9dd", kitchen: "#efe9dd", hall: "#efe9dd", landing: "#efe9dd",
   bathroom: "#d3dde2", ensuite: "#d3dde2", wc: "#d3dde2", gym: "#59616c",
 };
+
+const ROOM_FLOOR_KIND: Record<string, PbrTextureKind> = {
+  living: "wood", hall: "wood", landing: "wood", study: "wood",
+  bedroom2: "wood", bedroom3: "wood", master: "wood",
+  kitchen: "tile", bathroom: "tile", ensuite: "tile", wc: "tile",
+  garage: "concrete",
+};
+
+/** Model-overlay tints over PBR floor maps (near white, slightly warm on wood/kitchen). */
+const TEXTURED_ROOM_TINT: Record<string, string> = {
+  living: "#fff7ec", hall: "#fff7ec", landing: "#fff7ec", study: "#fff7ec",
+  bedroom2: "#fff7ec", bedroom3: "#fff7ec", master: "#fff7ec",
+  kitchen: "#fffaf2", bathroom: "#eef5fa", ensuite: "#eef5fa", wc: "#eef5fa",
+  garage: "#f5f5f2",
+};
+
+const FLOOR_SURFACE_CONFIG: Record<PbrTextureKind, { roughness: number; normalScale: number }> = {
+  wood: { roughness: 1.0, normalScale: 0.45 },
+  tile: { roughness: 0.95, normalScale: 0.55 },
+  concrete: { roughness: 1.0, normalScale: 0.5 },
+  grass: { roughness: 1.0, normalScale: 0.45 },
+};
+
+// Neutral light grey stone paving tint over concrete_floor_02_diff (blended with low map contrast).
+const PLINTH_PAVING_COLOR = new THREE.Color("#e4e1da");
 
 const PEOPLE_COLORS = ["#2563eb", "#db2777", "#16a34a", "#f59e0b"];
 
@@ -69,6 +104,14 @@ const _tmpColor = new THREE.Color();
 const _tmpBp = new THREE.Color();
 const _tmpLab = new THREE.Color();
 const _seenMats = new Set<THREE.Material>();
+
+function asCoffeePhase(v: unknown): CoffeePhase {
+  return v === "brewing" || v === "keep_warm" ? v : "idle";
+}
+
+function asAppliancePhase(v: unknown): AppliancePhase {
+  return v === "heating" || v === "washing" || v === "spinning" ? v : "idle";
+}
 
 const PIN_SPHERE_GEO = new THREE.SphereGeometry(1, 14, 10);
 const LIGHT_BULB_GEO = new THREE.SphereGeometry(0.12, 12, 8);
@@ -198,13 +241,20 @@ function cssColor(s: string): THREE.Color {
   return m ? new THREE.Color().setHSL(+m[1] / 360, +m[2] / 100, +m[3] / 100) : new THREE.Color(s);
 }
 
-function overlayColor(o: Overlay, rid: string, live?: RoomLive): THREE.Color {
-  if (o === "model" || !live) return new THREE.Color(MATERIAL[rid] ?? "#ddd");
+function overlayColor(o: Overlay, rid: string, live?: RoomLive, hasTexture = false): THREE.Color {
+  if (o === "model" || !live) {
+    return new THREE.Color(hasTexture ? (TEXTURED_ROOM_TINT[rid] ?? "#fff8ee") : (MATERIAL[rid] ?? "#ddd"));
+  }
   if (o === "temperature") return cssColor(temperatureColor(live.temperature));
   if (o === "humidity") return cssColor(humidityColor(live.humidity));
   if (o === "power") return cssColor(powerColor(live.power_w));
   return cssColor(residualColor(live.q_dist_w));
 }
+
+/** Async clear-sky IBL loaded outside the main scene Suspense; intensity is driven in Scene. */
+const SceneEnvironment = memo(function SceneEnvironment() {
+  return <Environment files="/hdri/kloofendal_43d_clear_puresky_1k.hdr" environmentIntensity={0} />;
+});
 
 interface Props {
   house: House;
@@ -254,12 +304,19 @@ function Scene({
   allPins = false,
 }: Props) {
   const gl = useThree((s) => s.gl);
+  const scene = useThree((s) => s.scene);
   const offsets = useRef<V3[]>(FLOOR_TARGETS[view].map((v) => [...v] as V3));
   const groups = [useRef<THREE.Group>(null), useRef<THREE.Group>(null)];
   const archRefs = [useRef<THREE.Group>(null), useRef<THREE.Group>(null)];
   const plinthRef = useRef<THREE.Group>(null);
   const controls = useRef<CameraControls>(null);
   const [upperVisible, setUpperVisible] = useState(view !== "ground");
+
+  const vacuumInitialPos = useMemo<V3>(() => {
+    const v = house.devices.find((d) => d.kind === "vacuum");
+    return v ? devicePosition(v, house) : [10.6, 0.15, 9.4];
+  }, [house]);
+  const vacuumPosRef = useRef<V3>([...vacuumInitialPos]);
 
   const bgRef = useRef<THREE.Color>(null);
   const fogRef = useRef<THREE.Fog>(null);
@@ -364,20 +421,32 @@ function Scene({
     if (bgRef.current) bgRef.current.lerp(bgTarget, tk);
     if (fogRef.current) fogRef.current.color.lerp(bgTarget, tk);
 
-    // Ambient & hemisphere lighting.
+    // Ambient, hemisphere & IBL lighting (rebalanced once HDRI environment is bound).
+    const hasEnv = scene.environment !== null;
     if (ambientRef.current) {
-      const ambTarget = THREE.MathUtils.lerp(THREE.MathUtils.lerp(0.35, 0.27, lab), 0.3, net);
+      const ambHome = hasEnv ? 0.14 : 0.35;
+      const ambLab = hasEnv ? 0.11 : 0.27;
+      const ambNet = hasEnv ? 0.18 : 0.3;
+      const ambTarget = THREE.MathUtils.lerp(THREE.MathUtils.lerp(ambHome, ambLab, lab), ambNet, net);
       ambientRef.current.intensity = THREE.MathUtils.lerp(ambientRef.current.intensity, ambTarget, tk);
       ambientRef.current.color.copy(AMBIENT_HOME).lerp(AMBIENT_NET, net);
     }
 
     const day = Math.min(1, irradiance / 300);
     if (hemi.current) {
-      const hemiBase = 0.45 + day * 0.6;
-      const hemiTarget = THREE.MathUtils.lerp(THREE.MathUtils.lerp(hemiBase, hemiBase * 0.76, lab), 0.54, net);
+      const hemiBase = hasEnv ? 0.2 + day * 0.24 : 0.45 + day * 0.6;
+      const hemiNet = hasEnv ? 0.36 : 0.54;
+      const hemiTarget = THREE.MathUtils.lerp(THREE.MathUtils.lerp(hemiBase, hemiBase * 0.76, lab), hemiNet, net);
       hemi.current.intensity = THREE.MathUtils.lerp(hemi.current.intensity, hemiTarget, tk);
       hemi.current.color.copy(HEMI_SKY_HOME).lerp(HEMI_SKY_NET, net);
       hemi.current.groundColor.copy(HEMI_GND_HOME).lerp(HEMI_GND_NET, net);
+    }
+
+    if (hasEnv) {
+      const envDay = ts != null ? day : 0.65;
+      const envHome = 0.1 + envDay * 0.3;
+      const envTarget = THREE.MathUtils.lerp(THREE.MathUtils.lerp(envHome, envHome * 0.78, lab), 0.18, net);
+      scene.environmentIntensity = THREE.MathUtils.lerp(scene.environmentIntensity, envTarget, tk);
     }
 
     // The sun follows the simulated clock, dimmed in lab/network modes.
@@ -393,7 +462,7 @@ function Scene({
         lastShadowSunPos.current.copy(sun.current.position);
         shadowDirtyRef.current = true;
       }
-      const sunBase = ts != null ? 0.35 + day * 2.4 : 1.5;
+      const sunBase = ts != null ? 0.32 + day * 2.15 : 1.4;
       const sunIntTarget = THREE.MathUtils.lerp(THREE.MathUtils.lerp(sunBase, sunBase * 0.72, lab), 0.68, net);
       sun.current.intensity = THREE.MathUtils.lerp(sun.current.intensity, sunIntTarget, tk);
       sunTarget.copy(day > 0.1 || ts == null ? SUN_DAY : SUN_NIGHT).lerp(SUN_NET, net);
@@ -434,7 +503,8 @@ function Scene({
     } else if (selected?.type === "device") {
       const d = house.devices.find((x) => x.id === selected.id);
       if (d) {
-        const p = devicePosition(d, house), o = off(deviceFloor(d, house));
+        const p = d.kind === "vacuum" ? vacuumPosRef.current : devicePosition(d, house);
+        const o = off(deviceFloor(d, house));
         target = [p[0] + o[0], p[1] + o[1], p[2] + o[2]];
       }
     }
@@ -570,6 +640,9 @@ function Scene({
     <>
       <color ref={bgRef} attach="background" args={[irradiance > 50 ? "#1a2436" : "#0b1120"]} />
       <fog ref={fogRef} attach="fog" args={[irradiance > 50 ? "#1a2436" : "#0b1120", 60, 140]} />
+      <Suspense fallback={null}>
+        <SceneEnvironment />
+      </Suspense>
       <ambientLight ref={ambientRef} intensity={0.35} />
       <hemisphereLight ref={hemi} args={["#dbeafe", "#3f3a33", 0.6]} />
       <directionalLight ref={sun} position={[0, 30, 20]} intensity={1.5} castShadow
@@ -603,6 +676,7 @@ function Scene({
                 roomZones={roomZones}
                 zoneFilter={effectiveZoneFilter}
                 shadowDirtyRef={shadowDirtyRef}
+                vacuumPosRef={vacuumPosRef}
                 onStaticMerged={handleStaticMerged}
               />
             </group>
@@ -621,6 +695,7 @@ function Scene({
                   key={d.id}
                   spec={d}
                   position={position}
+                  dynamicPosRef={d.kind === "vacuum" ? vacuumPosRef : undefined}
                   active={isActive(d, st)}
                   online={st?.online !== false}
                   threat={threatDevices.has(d.id)}
@@ -654,12 +729,27 @@ function Scene({
 
 function Plinth({ onMerged }: { onMerged: () => void }) {
   const ref = useRef<THREE.Group>(null);
+  const topMatRef = useRef<THREE.MeshStandardMaterial>(null);
+  const topGeo = useMemo(() => createTiledBoxGeometry(25, 0.3, 26, 4.0), []);
+  useEffect(() => () => topGeo.dispose(), [topGeo]);
+  useApplyStaticPbr(topMatRef, "concrete", {
+    loadedColor: PLINTH_PAVING_COLOR,
+    loadedRoughness: 0.92,
+    normalScale: 0.2,
+    mapStrength: 0.3,
+    mapDesat: 0.85,
+    onApplied: onMerged,
+  });
   useMergedStatic(ref, [], onMerged);
   return (
     <group ref={ref}>
-      <mesh position={[9, -0.27, 6.5]} receiveShadow>
-        <boxGeometry args={[25, 0.3, 26]} />
-        <meshStandardMaterial color="#cfcac0" roughness={0.9} />
+      <mesh position={[9, -0.27, 6.5]} geometry={topGeo} receiveShadow>
+        <meshStandardMaterial
+          ref={topMatRef}
+          color="#d6d3cc"
+          roughness={0.9}
+          userData={{ matKey: "plinth-paving" }}
+        />
       </mesh>
       <mesh position={[9, -0.5, 6.5]}>
         <boxGeometry args={[25.6, 0.3, 26.6]} />
@@ -681,12 +771,16 @@ const StaticFloorArchitecture = memo(function StaticFloorArchitecture({
   onMerged: () => void;
 }) {
   const ref = useRef<THREE.Group>(null);
-  useMergedStatic(ref, [house, floor], onMerged);
+  const [readyMask, setReadyMask] = useState(0);
+  const handleModelsReady = useCallback((groupBit: number) => {
+    setReadyMask((m) => m | groupBit);
+  }, []);
+  useMergedStatic(ref, [house, floor, readyMask], onMerged);
   return (
     <group ref={ref}>
       {walls.map((w, i) => <Wall key={i} w={w} />)}
       {floor === 1 && <Railings />}
-      <FurnitureFloor floor={floor} />
+      <FurnitureFloor floor={floor} onMaterialReady={onMerged} onModelsReady={handleModelsReady} />
     </group>
   );
 });
@@ -706,6 +800,7 @@ function FloorModel({
   roomZones,
   zoneFilter,
   shadowDirtyRef,
+  vacuumPosRef,
   onStaticMerged,
 }: {
   floor: number;
@@ -722,6 +817,7 @@ function FloorModel({
   roomZones: Record<string, ZoneId>;
   zoneFilter: ZoneFilter;
   shadowDirtyRef: { current: boolean };
+  vacuumPosRef: { current: V3 };
   onStaticMerged: () => void;
 }) {
   const rooms = useMemo(() => house.rooms.filter((r) => r.floor === floor), [house, floor]);
@@ -729,10 +825,42 @@ function FloorModel({
     const extras = house.extras.filter((e) => e.floor === floor);
     return wallsForFloor(rooms, extras);
   }, [house, floor, rooms]);
+
+  const liveSpecs = useMemo(() => {
+    const find = (kind: string) => house.devices.find((d) => d.kind === kind);
+    const vacuum = find("vacuum");
+    return {
+      vacuumId: vacuum?.id ?? "vacuum",
+      vacuumDock: vacuum ? devicePosition(vacuum, house) : ([10.6, 0.15, 9.4] as V3),
+      coffeeId: find("coffee_maker")?.id ?? "coffee",
+      evId: find("ev_charger")?.id ?? "ev_charger",
+      evWallZ: find("ev_charger")?.y ?? 3.5,
+      washerId: find("washer")?.id ?? "washer",
+      dishwasherId: find("dishwasher")?.id ?? "dishwasher",
+    };
+  }, [house]);
+
+  const openWindowRooms = useMemo(() => {
+    const set = new Set<string>();
+    for (const a of snapshot?.alerts ?? []) {
+      if (a.resolved_at == null && a.diagnosis === "window") {
+        set.add(a.room);
+      }
+    }
+    return set;
+  }, [snapshot?.alerts]);
+
   const devices = snapshot?.devices ?? {};
   const doorOpen = Boolean(devices.garage_door?.open);
-  const carHome = devices.ev_charger ? Boolean(devices.ev_charger.car_home) : true;
+  const evState = devices[liveSpecs.evId] ?? devices.ev_charger;
+  const carHome = evState ? Boolean(evState.car_home) : true;
+  const evCharging = Boolean(evState?.charging);
   const locked = devices.lock ? Boolean(devices.lock.locked) : true;
+  const vacuumCleaning = (devices[liveSpecs.vacuumId]?.phase ?? devices.vacuum?.phase) === "cleaning";
+  const coffeePhase = asCoffeePhase(devices[liveSpecs.coffeeId]?.phase ?? devices.coffee_maker?.phase);
+  const washerPhase = asAppliancePhase(devices[liveSpecs.washerId]?.phase ?? devices.washer?.phase);
+  const dishwasherPhase = asAppliancePhase(devices[liveSpecs.dishwasherId]?.phase ?? devices.dishwasher?.phase);
+  const carZRef = useRef(carHome ? 3.6 : -9);
 
   return (
     <group>
@@ -765,15 +893,35 @@ function FloorModel({
           room={r}
           live={snapshot?.rooms[r.id]}
           lightOn={Boolean(devices[`lights_${r.id}`]?.on)}
+          windowOpen={openWindowRooms.has(r.id)}
           walls={walls}
           toneRef={toneRef}
+          shadowDirtyRef={shadowDirtyRef}
         />
       ))}
       {floor === 0 && (
         <>
           <GarageDoor open={doorOpen} shadowDirtyRef={shadowDirtyRef} />
           <FrontDoor locked={locked} />
-          <MovingCar home={carHome} shadowDirtyRef={shadowDirtyRef} />
+          <MovingCar home={carHome} carZRef={carZRef} shadowDirtyRef={shadowDirtyRef} onCarReady={onStaticMerged} />
+          <EvCharger
+            wallZ={liveSpecs.evWallZ}
+            carHome={carHome}
+            charging={evCharging}
+            carZRef={carZRef}
+            toneRef={toneRef}
+          />
+          <RobotVacuum
+            dockX={liveSpecs.vacuumDock[0]}
+            dockZ={liveSpecs.vacuumDock[2]}
+            pinY={liveSpecs.vacuumDock[1]}
+            cleaning={vacuumCleaning}
+            vacuumPosRef={vacuumPosRef}
+            toneRef={toneRef}
+          />
+          <CoffeeSteam x={17.3} y={1.15} z={0.52} phase={coffeePhase} toneRef={toneRef} />
+          <VibratingAppliance kind="washer" phase={washerPhase} toneRef={toneRef} onModelReady={onStaticMerged} />
+          <VibratingAppliance kind="dishwasher" phase={dishwasherPhase} toneRef={toneRef} onModelReady={onStaticMerged} />
         </>
       )}
       {rooms.map((r) => {
@@ -822,6 +970,11 @@ function RoomFloor({
   const mat = useRef<THREE.MeshStandardMaterial>(null);
   const [hover, setHover] = useState(false);
 
+  const floorKind = ROOM_FLOOR_KIND[room.id] ?? null;
+  const texSet = usePbrTextureSet(floorKind);
+  const mapStrengthUniform = useRef({ value: 1.0 });
+  const hadTex = useRef(false);
+
   const liveScalar =
     overlay === "temperature" ? live?.temperature
       : overlay === "humidity" ? live?.humidity
@@ -829,24 +982,91 @@ function RoomFloor({
           : overlay === "residual" ? live?.q_dist_w
             : undefined;
 
+  const isDataOverlay = mode !== "network" && overlay !== "model" && liveScalar !== undefined;
+
   const targetColor = useMemo(() => {
     if (mode === "network") {
       const c = BP_FLOOR_BASE.clone();
       if (zone) c.lerp(new THREE.Color(ZONE_COLOR[zone]), zoneMatch ? 0.28 : 0.13);
       return c;
     }
-    const base = overlayColor(overlay, room.id, liveScalar === undefined ? undefined : live);
+    const base = overlayColor(overlay, room.id, liveScalar === undefined ? undefined : live, Boolean(texSet));
     if (mode === "lab") base.multiplyScalar(0.84);
     return base;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, overlay, room.id, liveScalar, zone, zoneMatch]);
+  }, [mode, overlay, room.id, liveScalar, zone, zoneMatch, texSet]);
+
+  const targetMapStrength = mode === "network" ? 0.24 : isDataOverlay ? 0.16 : 1.0;
 
   const status = live?.status ?? "ok";
   const thick = floor === 0 ? 0.1 : 0.22;
+  const geo = useMemo(
+    () => floorKind
+      ? createTiledBoxGeometry(room.w, thick, room.h, 1.5, room.x, room.y)
+      : new THREE.BoxGeometry(room.w, thick, room.h),
+    [floorKind, room.w, thick, room.h, room.x, room.y],
+  );
+  useEffect(() => () => geo.dispose(), [geo]);
+
+  useLayoutEffect(() => {
+    const m = mat.current;
+    if (!m) return;
+    m.color.copy(targetColor);
+    if (!floorKind) return;
+    const uniform = mapStrengthUniform.current;
+    m.onBeforeCompile = (shader) => {
+      shader.uniforms.uMapStrength = uniform;
+      shader.fragmentShader = shader.fragmentShader
+        .replace("#include <common>", "#include <common>\nuniform float uMapStrength;")
+        .replace(
+          "#include <map_fragment>",
+          `#ifdef USE_MAP
+            vec4 sampledDiffuseColor = texture2D( map, vMapUv );
+            diffuseColor.rgb *= mix( vec3( 1.0 ), sampledDiffuseColor.rgb, uMapStrength );
+            diffuseColor.a *= sampledDiffuseColor.a;
+          #endif`,
+        );
+    };
+    m.customProgramCacheKey = () => "room-floor-map-strength";
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [floorKind]);
+
+  useEffect(() => {
+    const m = mat.current;
+    if (!m || !texSet || !floorKind) return;
+    const cfg = FLOOR_SURFACE_CONFIG[floorKind];
+    m.map = texSet.map;
+    m.normalMap = texSet.normalMap;
+    m.roughnessMap = texSet.roughnessMap;
+    m.roughness = cfg.roughness;
+    if (!hadTex.current) {
+      hadTex.current = true;
+      mapStrengthUniform.current.value = targetMapStrength;
+      if (mode !== "network" && !isDataOverlay) {
+        m.color.copy(targetColor);
+      }
+    }
+    const ns = cfg.normalScale * (0.3 + 0.7 * mapStrengthUniform.current.value);
+    m.normalScale.set(ns, ns);
+    m.needsUpdate = true;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [texSet, floorKind]);
+
   useFrame(({ clock }, dt) => {
     if (!mat.current) return;
     const k = 1 - Math.exp(-dt * 5.5);
     mat.current.color.lerp(targetColor, k);
+    if (texSet && floorKind) {
+      const cur = mapStrengthUniform.current.value;
+      const next = Math.abs(targetMapStrength - cur) < 0.001
+        ? targetMapStrength
+        : cur + (targetMapStrength - cur) * k;
+      if (next !== cur) {
+        mapStrengthUniform.current.value = next;
+        const ns = FLOOR_SURFACE_CONFIG[floorKind].normalScale * (0.3 + 0.7 * next);
+        mat.current.normalScale.set(ns, ns);
+      }
+    }
     const pulse = status === "ok" ? 0 : 0.35 + 0.35 * Math.sin(clock.elapsedTime * 4);
     mat.current.emissive.copy(
       status === "alert" ? EMISSIVE_ALERT
@@ -861,11 +1081,10 @@ function RoomFloor({
     onSelect({ type: "room", id: room.id });
   };
   return (
-    <mesh position={[room.x + room.w / 2, -thick / 2, room.y + room.h / 2]} receiveShadow onClick={click}
+    <mesh position={[room.x + room.w / 2, -thick / 2, room.y + room.h / 2]} geometry={geo} receiveShadow onClick={click}
       userData={{ dynamic: true, toneSkip: true }}
       onPointerOver={(e) => { e.stopPropagation(); setHover(true); document.body.style.cursor = "pointer"; }}
       onPointerOut={() => { setHover(false); document.body.style.cursor = ""; }}>
-      <boxGeometry args={[room.w, thick, room.h]} />
       <meshStandardMaterial ref={mat} roughness={0.85} />
     </mesh>
   );
@@ -888,7 +1107,7 @@ function Wall({ w }: { w: WallSeg }) {
     <mesh key={key} position={[cx, y0 + h / 2, cz]}>
       <boxGeometry args={size(h)} />
       <meshStandardMaterial color={clear ? "#a8d8ff" : "#f8fafc"} transparent opacity={clear ? 0.18 : 0.34}
-        roughness={0.1} metalness={0.1} depthWrite={false} />
+        roughness={0.08} metalness={0.15} depthWrite={false} />
     </mesh>
   );
   const trim = (y: number, key: string) => (
@@ -926,7 +1145,7 @@ function Railings() {
           <group key={i}>
             <mesh position={pos}>
               <boxGeometry args={h ? [len, 1.1, 0.03] : [0.03, 1.1, len]} />
-              <meshStandardMaterial color="#bfe3ff" transparent opacity={0.22} depthWrite={false} />
+              <meshStandardMaterial color="#bfe3ff" transparent opacity={0.22} roughness={0.1} metalness={0.15} depthWrite={false} />
             </mesh>
             <mesh position={[pos[0], 1.1, pos[2]]} castShadow>
               <boxGeometry args={h ? [len, 0.04, 0.06] : [0.06, 0.04, len]} />
@@ -953,14 +1172,18 @@ function RoomLife({
   room,
   live,
   lightOn,
+  windowOpen,
   walls,
   toneRef,
+  shadowDirtyRef,
 }: {
   room: RoomSpec;
   live?: RoomLive;
   lightOn: boolean;
+  windowOpen: boolean;
   walls: WallSeg[];
   toneRef: { current: { net: number; lab: number } };
+  shadowDirtyRef: { current: boolean };
 }) {
   const rad = useRef<THREE.MeshStandardMaterial>(null);
   const poolMesh = useRef<THREE.Mesh>(null);
@@ -1001,6 +1224,15 @@ function RoomLife({
   return (
     <group userData={{ dynamic: true }}>
       {radiator}
+      {win && (
+        <OpenWindowEffect
+          room={room}
+          win={win}
+          open={windowOpen}
+          toneRef={toneRef}
+          shadowDirtyRef={shadowDirtyRef}
+        />
+      )}
       <mesh
         ref={poolMesh}
         position={[cx, 0.022, cz]}
@@ -1077,7 +1309,17 @@ function FrontDoor({ locked }: { locked: boolean }) {
   );
 }
 
-function MovingCar({ home, shadowDirtyRef }: { home: boolean; shadowDirtyRef: { current: boolean } }) {
+function MovingCar({
+  home,
+  carZRef,
+  shadowDirtyRef,
+  onCarReady,
+}: {
+  home: boolean;
+  carZRef: { current: number };
+  shadowDirtyRef: { current: boolean };
+  onCarReady: () => void;
+}) {
   const ref = useRef<THREE.Group>(null);
   useFrame((_, dt) => {
     const g = ref.current;
@@ -1088,9 +1330,14 @@ function MovingCar({ home, shadowDirtyRef }: { home: boolean; shadowDirtyRef: { 
       g.position.z += Math.sign(diff) * Math.min(Math.abs(diff), dt * 3);
       shadowDirtyRef.current = true;
     }
+    carZRef.current = g.position.z;
     g.visible = g.position.z > -6; // away: off the plot, hidden (also when the page loads with the car away)
   });
-  return <group ref={ref} position={[0, 0, home ? 3.6 : -9]} visible={home} userData={{ dynamic: true }}><Car x={3} z={0} /></group>;
+  return (
+    <group ref={ref} position={[0, 0, home ? 3.6 : -9]} visible={home} userData={{ dynamic: true }}>
+      <Car x={3} z={0} onModelReady={onCarReady} />
+    </group>
+  );
 }
 
 interface RoomTagProps {
@@ -1173,9 +1420,33 @@ function ThreatRing() {
   );
 }
 
+function FollowPosition({
+  targetRef,
+  posRef,
+}: {
+  targetRef: { current: THREE.Group | null };
+  posRef: { current: V3 };
+}) {
+  useLayoutEffect(() => {
+    const g = targetRef.current;
+    if (g) g.position.set(posRef.current[0], posRef.current[1], posRef.current[2]);
+  }, [targetRef, posRef]);
+
+  useFrame(() => {
+    const g = targetRef.current;
+    if (!g) return;
+    const p = posRef.current;
+    if (g.position.x !== p[0] || g.position.y !== p[1] || g.position.z !== p[2]) {
+      g.position.set(p[0], p[1], p[2]);
+    }
+  });
+  return null;
+}
+
 interface DevicePinProps {
   spec: DeviceSpec;
   position: V3;
+  dynamicPosRef?: { current: V3 };
   active: boolean;
   online: boolean;
   threat: boolean;
@@ -1190,6 +1461,7 @@ interface DevicePinProps {
 const DevicePin = memo(function DevicePin({
   spec,
   position,
+  dynamicPosRef,
   active,
   online,
   threat,
@@ -1200,13 +1472,15 @@ const DevicePin = memo(function DevicePin({
   summaryText,
   onSelect,
 }: DevicePinProps) {
+  const groupRef = useRef<THREE.Group>(null);
   const isDim = visible && dimmed;
   const alertColor = threat || blockedHighlight ? "#ef4444" : ZONE_COLOR[spec.zone];
   const emissiveIntensity = isDim ? 0.2 : threat ? 3 : blockedHighlight ? 2.6 : active ? 2.2 : 0.6;
   const radius = selected ? 0.13 : blockedHighlight ? 0.115 : 0.09;
 
   return (
-    <group position={position} visible={visible} userData={{ dynamic: true }}>
+    <group ref={groupRef} position={dynamicPosRef ? undefined : position} visible={visible} userData={{ dynamic: true }}>
+      {dynamicPosRef && <FollowPosition targetRef={groupRef} posRef={dynamicPosRef} />}
       <mesh geometry={PIN_SPHERE_GEO} scale={radius} userData={{ dynamic: true }}>
         <meshStandardMaterial
           key={isDim ? "dim" : "lit"}
@@ -1246,6 +1520,7 @@ const DevicePin = memo(function DevicePin({
   prev.position[0] === next.position[0] &&
   prev.position[1] === next.position[1] &&
   prev.position[2] === next.position[2] &&
+  prev.dynamicPosRef === next.dynamicPosRef &&
   prev.active === next.active &&
   prev.online === next.online &&
   prev.threat === next.threat &&

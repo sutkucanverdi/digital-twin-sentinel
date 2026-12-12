@@ -1,4 +1,4 @@
-import { Profiler, useState } from "react";
+import { Profiler, useEffect, useState } from "react";
 import { AlertsPanel } from "./components/AlertsPanel";
 import { DevicePanel } from "./components/DevicePanel";
 import { DevicesView } from "./components/DevicesView";
@@ -59,18 +59,35 @@ const PANEL_LABEL: Record<DrawerPanel, string> = {
   lab: "Scenario Lab",
 };
 
+/** The work mode can be linked to directly: #network or #lab. */
+function modeFromHash(): WorkMode {
+  const h = location.hash.slice(1);
+  return h === "network" || h === "lab" ? h : "home";
+}
+
 export default function App() {
   const { house, snapshot, history, connected } = useTwin();
-  const [mode, setMode] = useState<WorkMode>("home");
+  const [mode, setMode] = useState<WorkMode>(modeFromHash);
   const [selected, setSelected] = useState<Selection | null>(null);
   const [view, setView] = useState<FloorView>("ground");
   const [overlay, setOverlay] = useState<Overlay>("model");
-  const [layers, setLayers] = useState<Layers>({ devices: true, flows: false, labels: true });
+  const [layers, setLayers] = useState<Layers>(() => ({ devices: true, flows: modeFromHash() !== "home", labels: true }));
   const [allPins, setAllPins] = useState(false);
   const [zoneFilter, setZoneFilter] = useState<ZoneFilter>("all");
-  const [drawer, setDrawer] = useState<DrawerView>(null);
+  const [drawer, setDrawer] = useState<DrawerView>(() => (modeFromHash() === "lab" ? { kind: "lab" } : null));
   const [prevDrawer, setPrevDrawer] = useState<DrawerPanel | null>(null);
   const [focusKey, setFocusKey] = useState(0);
+
+  useEffect(() => {
+    const onHash = () => {
+      const m = modeFromHash();
+      setMode(m);
+      setLayers((prev) => ({ ...prev, devices: true, flows: m !== "home" }));
+      setDrawer(m === "lab" ? { kind: "lab" } : null);
+    };
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
 
   if (!house) {
     return <div className="loading">{connected ? "Loading twin…" : "Connecting to the twin service on :8000…"}</div>;
@@ -111,6 +128,8 @@ export default function App() {
 
   const switchMode = (next: WorkMode) => {
     setMode(next);
+    // The mode is part of the URL (#network, #lab) so a view can be linked to directly.
+    window.history.replaceState(null, "", next === "home" ? location.pathname + location.search : `#${next}`);
     setPrevDrawer(null);
     if (next === "home") {
       setLayers({ labels: true, devices: true, flows: false });
@@ -123,6 +142,7 @@ export default function App() {
       setDrawer({ kind: "lab" });
     }
   };
+
 
   const togglePanel = (kind: DrawerPanel) => {
     setPrevDrawer(null);

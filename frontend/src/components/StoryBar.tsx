@@ -67,6 +67,13 @@ function detectionTiming(alertStartedAt: number, scenarioStartedTs: number | nul
   return `at ${fmtTime(alertStartedAt)}`;
 }
 
+/** Start time of the scenario as this page saw it; unknown if the page opened after the twin had already detected it. */
+function triggerMeta(startedTs: number | null | undefined, alertStartedAt: number | undefined): string | undefined {
+  if (startedTs == null) return undefined;
+  if (alertStartedAt != null && alertStartedAt < startedTs) return "already running";
+  return fmtTime(startedTs);
+}
+
 export function StoryBar({ house, snapshot, onInspect, onOpenNetwork }: {
   house: House;
   snapshot: Snapshot | null;
@@ -245,7 +252,7 @@ export function StoryBar({ house, snapshot, onInspect, onOpenNetwork }: {
         num: "①",
         title: "Triggered",
         detail: headline,
-        meta: meta?.startedTs != null ? fmtTime(meta.startedTs) : undefined,
+        meta: triggerMeta(meta?.startedTs, matchingAlert?.started_at),
         status: "done",
       },
       defenseStep,
@@ -291,7 +298,7 @@ export function StoryBar({ house, snapshot, onInspect, onOpenNetwork }: {
         num: "①",
         title: "Triggered",
         detail: faultText,
-        meta: meta?.startedTs != null ? fmtTime(meta.startedTs) : undefined,
+        meta: triggerMeta(meta?.startedTs, matchingAlert?.started_at),
         status: "done",
       },
       {

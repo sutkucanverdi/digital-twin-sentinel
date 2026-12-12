@@ -26,8 +26,10 @@ interface Bucket {
 
 function materialSignature(mat: THREE.Material): string {
   if (mat instanceof THREE.MeshStandardMaterial) {
+    const matKey = typeof mat.userData?.matKey === "string" ? mat.userData.matKey : "";
     return [
       "std",
+      matKey,
       mat.color.getHexString(),
       mat.emissive.getHexString(),
       mat.emissiveIntensity.toFixed(3),
@@ -39,7 +41,10 @@ function materialSignature(mat: THREE.Material): string {
       mat.side,
       mat.wireframe ? 1 : 0,
       mat.toneMapped ? 1 : 0,
+      mat.vertexColors ? 1 : 0,
       mat.map?.uuid ?? "",
+      mat.normalMap?.uuid ?? "",
+      mat.roughnessMap?.uuid ?? "",
     ].join("|");
   }
   return `mat|${mat.uuid}`;
@@ -78,6 +83,37 @@ function collectStaticMeshes(root: THREE.Object3D, out: THREE.Mesh[]) {
   }
 }
 
+function flipGeometryWinding(g: THREE.BufferGeometry) {
+  const idx = g.index;
+  if (idx) {
+    for (let i = 0; i < idx.count; i += 3) {
+      const b = idx.getX(i + 1);
+      const c = idx.getX(i + 2);
+      idx.setX(i + 1, c);
+      idx.setX(i + 2, b);
+    }
+    idx.needsUpdate = true;
+  } else {
+    const pos = g.attributes.position;
+    if (!pos) return;
+    for (const attr of Object.values(g.attributes)) {
+      if (!(attr instanceof THREE.BufferAttribute)) continue;
+      const itemSize = attr.itemSize;
+      const arr = attr.array as Float32Array;
+      for (let i = 0; i < attr.count; i += 3) {
+        const o1 = (i + 1) * itemSize;
+        const o2 = (i + 2) * itemSize;
+        for (let k = 0; k < itemSize; k++) {
+          const tmp = arr[o1 + k];
+          arr[o1 + k] = arr[o2 + k];
+          arr[o2 + k] = tmp;
+        }
+      }
+      attr.needsUpdate = true;
+    }
+  }
+}
+
 function normalizeAndMerge(entries: BucketEntry[], invGroup: THREE.Matrix4): THREE.BufferGeometry | null {
   const geoms: THREE.BufferGeometry[] = [];
   let allIndexed = true;
@@ -86,8 +122,15 @@ function normalizeAndMerge(entries: BucketEntry[], invGroup: THREE.Matrix4): THR
   for (let i = 0; i < entries.length; i++) {
     const mesh = entries[i].mesh;
     const g = mesh.geometry.clone();
+    g.clearGroups();
     _relMatrix.multiplyMatrices(invGroup, mesh.matrixWorld);
     g.applyMatrix4(_relMatrix);
+    if (_relMatrix.determinant() < 0) {
+      flipGeometryWinding(g);
+    }
+    if (!g.attributes.normal) {
+      g.computeVertexNormals();
+    }
     if (g.index) anyIndexed = true;
     else allIndexed = false;
     geoms.push(g);
@@ -104,12 +147,22 @@ function normalizeAndMerge(entries: BucketEntry[], invGroup: THREE.Matrix4): THR
     }
   }
 
-  // Keep only the attribute intersection across the batch so mergeGeometries never rejects.
-  const commonAttrs = new Set(Object.keys(geoms[0].attributes));
+  // Keep only the compatible attribute intersection across the batch so mergeGeometries never rejects.
+  const firstAttrs = geoms[0].attributes;
+  const commonAttrs = new Set(Object.keys(firstAttrs));
   for (let i = 1; i < geoms.length; i++) {
     const attrs = geoms[i].attributes;
     for (const name of commonAttrs) {
-      if (!(name in attrs)) commonAttrs.delete(name);
+      const a = firstAttrs[name];
+      const b = attrs[name];
+      if (
+        !b ||
+        a.itemSize !== b.itemSize ||
+        a.normalized !== b.normalized ||
+        a.array.constructor !== b.array.constructor
+      ) {
+        commonAttrs.delete(name);
+      }
     }
   }
   for (let i = 0; i < geoms.length; i++) {
